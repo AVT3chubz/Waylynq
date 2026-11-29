@@ -8842,9 +8842,12 @@ body.light-mode .wl27-note { background: rgba(0, 0, 0, .035); }
         <span id="onRoadShield" class="tl-shield"></span>
         <span class="tl-road" id="onRoadName">&mdash;</span>
         <span class="tl-left"><b id="milesLeft" class="num">--</b> mi</span>
-        <button id="tripCompass" type="button" title="Toggle north up / heading up" aria-label="Compass">
-          <span class="tc-ring"><span class="tc-n">N</span><span class="tc-needle"></span></span>
-        </button>
+        <span class="tl-compass-col">
+          <button id="tripCompass" type="button" title="Toggle north up / heading up" aria-label="Compass">
+            <span class="tc-ring"><span class="tc-n">N</span><span class="tc-needle"></span></span>
+          </button>
+          <button id="holidayFxBtn" type="button" title="Holiday decorations on/off" aria-label="Toggle holiday decorations">&#129413;</button>
+        </span>
         <span class="tl-more">Trip &#8250;</span>
       </div>
       <div id="destRow"><span class="dr-flag">&#127937;</span><span class="tl-dest" id="destLine">&mdash;</span></div>
@@ -8864,6 +8867,7 @@ body.light-mode .wl27-note { background: rgba(0, 0, 0, .035); }
       <button id="navAddStop" type="button">&#128681; Add a stop</button>
       <button id="navRecalc" type="button">&#8635; Recalculate now</button>
       <button id="navDiag" type="button">&#128295; Diagnostics</button>
+      <button id="navSim" type="button">&#9654; Simulate drive</button>
       <div class="menu-sep"></div>
       <button id="navExit" type="button">&#10005; End navigation</button>
     </div>
@@ -12408,7 +12412,12 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       w.terminate(); return true;
     } catch (e) { return false; }
   })();
-  const WL_NO_3D = WL_LOWPOWER || !WL_BLOB_WORKER_OK;
+  /* 3D is gated on ACTUAL capability (can this browser spin up MapLibre's blob
+     workers?), not on the Tesla user-agent. A Tesla whose browser can run the 3D
+     engine now gets it — in the low-power config below (no antialias, tiny tile
+     cache, no heavy extruded geometry) so it stays light. Only a browser that
+     genuinely can't create blob workers (which would crash mid-init) stays 2D. */
+  const WL_NO_3D = !WL_BLOB_WORKER_OK;
   try { if (WL_NO_3D) document.documentElement.classList.add('wl-no3d'); } catch (e) {}
 
   function ensureMap3d() {
@@ -12634,7 +12643,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
   /* ==================================================================
      TURN-BY-TURN NAVIGATION
   ================================================================== */
-  let navCoords = [], navCum = [], navSteps = [], navStepIndex = 0;
+  let navCoords = [], navCum = [], navSteps = [], navStepIndex = 0, navTurnJustPassed = false;
   let navWatchId = null, navDot = null;
   let traveledMeters = 0, tripOdometer = 0, lastNavPos = null, tripStartMs = null;
   let navFollow = true, recenterTimer = null;
@@ -13325,6 +13334,17 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       }
       navStepIndex++;
       if (allStepsOpen) renderStepsList();
+      navTurnJustPassed = true;
+    }
+    /* On every turn, snap the 2D map straight back onto the car so the driver is
+       always centered through the maneuver (Tesla-style responsiveness). */
+    if (navTurnJustPassed) {
+      navTurnJustPassed = false;
+      if (navFollow && document.body.classList.contains('r28-v2d')) {
+        suppressFollowBreak = true;
+        try { map.setView([cur.lat, cur.lng], Math.max(map.getZoom(), 16.5), { animate: true, duration: 0.45 }); } catch (e) {}
+        setTimeout(() => { suppressFollowBreak = false; }, 500);
+      }
     }
 
     const remainMetersLive = Math.max(0, totalMeters - proj.distAlong);
@@ -13442,6 +13462,61 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     if (navDot) { map.removeLayer(navDot); navDot = null; }
   }
 
+  /* ==================================================================
+     DRIVE SIMULATION  — an accurate "demo drive" for showing WayLynQ without a
+     real car (for the judges). It walks a virtual vehicle ALONG the route
+     polyline and feeds each point into the SAME position handler the GPS uses,
+     so the car can never wander off-road or glitch: every simulated fix is a
+     point that sits exactly on the planned line, with the heading of that
+     segment. Everything downstream — the moving car, ETA, turns, speed,
+     course-up rotation, voice — plays out just as on a real drive.
+  ================================================================== */
+  let simState = null;
+  function simBtnLabel() { const b = $('navSim'); if (b) b.innerHTML = simState ? '⏹ Stop simulation' : '▶ Simulate drive'; }
+  function stopDriveSim() { if (simState) { clearInterval(simState.timer); simState = null; } simBtnLabel(); }
+  function runDriveSim() {
+    const src = (navCoords && navCoords.length > 1)
+      ? navCoords.map((c) => ({ lat: c[0], lng: c[1] }))
+      : (allRoutes[activeRouteIndex] && allRoutes[activeRouteIndex].coords
+          ? allRoutes[activeRouteIndex].coords.map((c) => ({ lat: c[0], lng: c[1] })) : null);
+    if (!src || src.length < 2) { showBubble('No route to simulate yet — plan one first.'); return; }
+    const cum = [0];
+    for (let i = 1; i < src.length; i++) cum[i] = cum[i - 1] + haversine(src[i - 1], src[i]);
+    const total = cum[cum.length - 1];
+    if (!(total > 0)) { showBubble('That route is too short to simulate.'); return; }
+    stopNavWatch();              // take over from real GPS for the demo
+    navFollow = true;
+    let dist = 0;
+    const SPEED = 18;            // m/s cruise (~40 mph), steady for a clean demo
+    simState = { timer: setInterval(() => {
+      dist += SPEED;            // one fix per second
+      const done = dist >= total;
+      const at = Math.min(dist, total);
+      let i = 1; while (i < cum.length && cum[i] < at) i++;
+      const a = src[i - 1], b = src[i] || src[i - 1];
+      const segLen = Math.max(1e-6, cum[i] - cum[i - 1]);
+      const f = (at - cum[i - 1]) / segLen;
+      const cur = { lat: a.lat + (b.lat - a.lat) * f, lng: a.lng + (b.lng - a.lng) * f };
+      const hdg = bearing(a, b);
+      try { onNavPosition({ coords: { latitude: cur.lat, longitude: cur.lng, speed: SPEED, heading: hdg, accuracy: 5 } }); } catch (e) {}
+      if (done) stopDriveSim();
+    }, 1000) };
+    simBtnLabel();
+    showBubble('▶ Simulating the drive — the car follows the route exactly.');
+  }
+  function startDriveSim() {
+    if (simState) { stopDriveSim(); return; }   // tapping again stops it
+    const planned = (navCoords && navCoords.length > 1) ||
+      (allRoutes[activeRouteIndex] && allRoutes[activeRouteIndex].coords && allRoutes[activeRouteIndex].coords.length > 1);
+    if (!planned) { showBubble('Plan a route first, then tap Simulate drive.'); return; }
+    if (!navActive()) { enterNavMode(); setTimeout(runDriveSim, 700); }
+    else runDriveSim();
+  }
+  (function () {
+    const b = $('navSim');
+    if (b) b.addEventListener('click', () => { const m = $('navMenu'); if (m) m.classList.add('hidden'); startDriveSim(); });
+  })();
+
   /* Computes the opening navigation state from what is already known: the
      route line, the step table, and whatever position we last had. No fake
      values - if there is no position yet it measures from the route's own
@@ -13499,7 +13574,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       $('altRoutesPanel').classList.add('hidden');
       $('bubble').classList.add('nav-shift');
       $('navMode').classList.add('active');
-      tripStartMs = Date.now(); arrivalShown = false;
+      tripStartMs = Date.now(); arrivalShown = false; navPaceTrail = [];
       tripOdometer = 0; traveledMeters = 0;
       tripPlannedMeters = route.distance;
       plannedArrivalMs = Date.now() + route.duration * trafficMultiplier * 1000 + dwellTotalMs();
@@ -13550,7 +13625,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     stopSmoothProgress();
     stopCameraLoop();
     setIndicator(null);
-    stopNavWatch(); stopWeatherWatch(); clearProgressSplit();
+    stopNavWatch(); stopWeatherWatch(); stopDriveSim(); clearProgressSplit();
     allStepsOpen = false; $('stepsPanel').classList.add('hidden'); $('navSteps').classList.remove('on');
     clearTimeout(recenterTimer);
     $('controls').style.display = '';
@@ -13792,23 +13867,51 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     return t[code] || ['\u{1F321}\uFE0F', 'Unknown'];
   }
   let radarLayer = null, radarFrames = [], radarIdx = 0, radarTimer = null;
+  const RADAR_OPACITY = 0.78;   /* only paints where there's precipitation, so a
+                                   high value makes storms vivid while clear sky
+                                   stays fully transparent. */
+  /* Mirror the radar onto the 3D map too, so storms show whichever view you're
+     in (the old radar lived only on the hidden 2D map). */
+  function set3dRadar(url) {
+    if (!map3d || !map3dReady) return;
+    try {
+      if (!url) {
+        if (map3d.getLayer('wl-radar')) map3d.removeLayer('wl-radar');
+        if (map3d.getSource('wl-radar')) map3d.removeSource('wl-radar');
+        return;
+      }
+      const src = map3d.getSource('wl-radar');
+      if (src && src.setTiles) { src.setTiles([url]); return; }
+      map3d.addSource('wl-radar', { type: 'raster', tiles: [url], tileSize: 256 });
+      map3d.addLayer({ id: 'wl-radar', type: 'raster', source: 'wl-radar', paint: { 'raster-opacity': 0.66 } });
+    } catch (e) {}
+  }
+  function paintRadarFrame() {
+    const url = radarFrames[radarIdx];
+    if (!url) return;
+    if (radarLayer) map.removeLayer(radarLayer);
+    radarLayer = L.tileLayer(url, { opacity: RADAR_OPACITY, zIndex: 350 }).addTo(map);
+    set3dRadar(url);
+  }
   async function startRadar() {
     try {
       const res = await fetch(RAINVIEWER);
       const d = await res.json();
+      /* Scheme 4 (The Weather Channel) renders light rain green through storms in
+         red/magenta, so heavy weather reads at a glance. */
       radarFrames = ((d.radar && d.radar.past) || []).slice(-8).map((f) => 'https://tilecache.rainviewer.com/v2/radar/' + f.time + '/256/{z}/{x}/{y}/4/1_1.png');
       if (!radarFrames.length) { showError('Radar has no recent frames right now.'); return; }
-      radarIdx = 0;
-      if (radarLayer) map.removeLayer(radarLayer);
-      radarLayer = L.tileLayer(radarFrames[0], { opacity: 0.55 }).addTo(map);
-      radarTimer = setInterval(() => {
-        radarIdx = (radarIdx + 1) % radarFrames.length;
-        if (radarLayer) map.removeLayer(radarLayer);
-        radarLayer = L.tileLayer(radarFrames[radarIdx], { opacity: 0.55 }).addTo(map);
-      }, 700);
+      radarIdx = radarFrames.length - 1;   // start on the most recent frame
+      clearInterval(radarTimer);
+      paintRadarFrame();
+      radarTimer = setInterval(() => { radarIdx = (radarIdx + 1) % radarFrames.length; paintRadarFrame(); }, 850);
     } catch (e) { showError('Could not load radar right now.'); }
   }
-  function stopRadar() { clearInterval(radarTimer); radarTimer = null; if (radarLayer) { map.removeLayer(radarLayer); radarLayer = null; } }
+  function stopRadar() {
+    clearInterval(radarTimer); radarTimer = null;
+    if (radarLayer) { map.removeLayer(radarLayer); radarLayer = null; }
+    set3dRadar(null);
+  }
 
   /* ------------------------------------------------------------------
      AUTOMATIC WEATHER-AWARE RE-OPTIMIZATION  (new feature)
@@ -16300,7 +16403,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
   let routeElevation = null;
   let liveDistToTurn = 0;
   let navStepStart = [], navStepDurAt = [], navTotalDist = 0, navTotalDur = 0, navDistAlong = 0;
-  let navRemainDur = 0, navFactor = 1, factorSmoothed = 0, shownMin = null, shownMi = null, tripPlannedMeters = 0;
+  let navRemainDur = 0, navFactor = 1, factorSmoothed = 0, shownMin = null, shownMi = null, tripPlannedMeters = 0, navPaceTrail = [];
   let matchedAlong = null;
 
   // Distance along the route at which each maneuver happens. Tracking the
@@ -16349,23 +16452,40 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
        optimistic guess for the first minute and then lurched. 120 m is
        enough to tell a car park from a motorway. */
     if (!tripStartMs || navDistAlong < 120 || soFar < 8) return trafficMultiplier;
+    const now = Date.now();
+    /* Rolling trail of (time, distance covered) so pace is judged over the
+       RECENT stretch of road, not cumulatively from the trip's start. The old
+       code divided total elapsed time by total planned time, so one slow minute
+       early on (pulling out, first lights, a jam) inflated the arrival time for
+       the whole drive and it could only ever climb — never recover. A moving
+       window lets the estimate fall back toward the plan once you're rolling,
+       so the time-left counts DOWN as you drive instead of creeping up. */
+    navPaceTrail.push({ t: now, d: navDistAlong });
+    const WINDOW_MS = 95000;                               // ~1.5 min of recent driving
+    while (navPaceTrail.length > 2 && navPaceTrail[0].t < now - WINDOW_MS) navPaceTrail.shift();
+    if (navPaceTrail.length > 600) navPaceTrail.splice(0, navPaceTrail.length - 600);
     const stopped = Math.max(0, dwellTotalMs() - dwellRemainingMs) / 1000;
-    const elapsed = (Date.now() - tripStartMs) / 1000 - stopped;
-    if (elapsed <= 0) return trafficMultiplier;
+    const elapsedAll = (now - tripStartMs) / 1000 - stopped;
+    if (elapsedAll <= 0) return trafficMultiplier;
     /* A position that jumps - coming out of a tunnel, regaining signal in a
        city, or the app being backgrounded and resumed - implies a speed no
-       car reached. Feeding that into the pace factor would rewrite the whole
-       arrival time off one bad fix, so anything implausible is ignored and
-       the previous estimate stands. */
-    const impliedKmh = elapsed > 0 ? (navDistAlong / 1000) / (elapsed / 3600) : 0;
+       car reached, so anything implausible is ignored and the estimate stands. */
+    const impliedKmh = (navDistAlong / 1000) / (elapsedAll / 3600);
     if (!isFinite(impliedKmh) || impliedKmh > 190) return factorSmoothed || trafficMultiplier;
-    const measured = clamp(elapsed / soFar, 0.6, 2.4);
-    /* How much that measurement is actually worth. Over the first 120 m it
-       means almost nothing - pulling away briskly from a junction used to
-       rescale a two-and-a-half-hour drive and knock half an hour off it,
-       which is the jump that made the arrival time look untrustworthy. The
-       router's own estimate is trusted until there is real evidence, and by
-       five kilometres the measured pace has taken over completely. */
+    // Recent-window pace, with the cumulative figure as a fallback until the
+    // window holds enough real driving to be trustworthy.
+    const head = navPaceTrail[0];
+    const winDist = navDistAlong - head.d;
+    const winPlanned = soFar - plannedDurationAt(head.d);
+    const winElapsed = (now - head.t) / 1000;
+    let measured;
+    if (winDist > 250 && winPlanned > 15 && winElapsed > 0) {
+      measured = clamp(winElapsed / winPlanned, 0.6, 2.2);
+    } else {
+      measured = clamp(elapsedAll / soFar, 0.6, 2.2);
+    }
+    /* How much that measurement is worth. Over the first 120 m it means almost
+       nothing; by five kilometres the measured pace has taken over completely. */
     const confidence = clamp((navDistAlong - 120) / 5000, 0, 1);
     return trafficMultiplier + (measured - trafficMultiplier) * confidence;
   }
@@ -18647,7 +18767,54 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     const b = $('navNorthBtn');
     if (b) b.classList.toggle('on', northUp);
     showBubble(northUp ? 'North stays at the top.' : 'The map turns with you.');
+    courseUpApply();   // apply the change to the 2D map immediately
   }
+
+  /* ==================================================================
+     2D COURSE-UP  — turn the flat (Leaflet) map so the car's direction of
+     travel always points UP, the way a Tesla does, instead of leaving north
+     fixed at the top (which made driving south look like driving backwards).
+     Leaflet can't rotate itself, so we rotate its whole #map element. #map is
+     position:fixed/inset:0, and the matching CSS oversizes it past the screen
+     while it's turned, so the viewport edge hides the rotated corners — no
+     blank wedges. Only runs while navigating, following, in heading-up 2D;
+     honoring the compass toggle (north-up) switches it straight off.
+  ================================================================== */
+  let wlCourseOn = false, wlRotShown = 0;
+  function courseUpActive() {
+    try {
+      return navActive() && navFollow && !northUp && document.body.classList.contains('r28-v2d');
+    } catch (e) { return false; }
+  }
+  function setCourseClass(on) {
+    if (on === wlCourseOn) return;
+    wlCourseOn = on;
+    try { document.documentElement.classList.toggle('wl-course', on); } catch (e) {}
+    const mapEl = document.getElementById('map');
+    if (!on && mapEl) { try { mapEl.style.setProperty('--wl-rot', '0deg'); } catch (e) {} }
+    // The #map element just changed size (oversized when on), so Leaflet must
+    // re-measure and re-center on the car.
+    setTimeout(() => {
+      try {
+        map.invalidateSize(false);
+        const p = lastNavPos || livePosition;
+        if (p) { suppressFollowBreak = true; map.setView([p.lat, p.lng], Math.max(map.getZoom(), 16.5), { animate: false }); setTimeout(() => { suppressFollowBreak = false; }, 250); }
+      } catch (e) {}
+    }, 20);
+  }
+  function courseUpApply() {
+    const on = courseUpActive();
+    setCourseClass(on);
+    if (on) {
+      const target = -(headingDeg || 0);
+      let d = ((target - wlRotShown + 540) % 360) - 180;   // shortest way round the compass
+      if (Math.abs(d) < 0.2) wlRotShown = target; else wlRotShown += d * 0.22;  // ease toward it
+      const mapEl = document.getElementById('map');
+      if (mapEl) { try { mapEl.style.setProperty('--wl-rot', wlRotShown.toFixed(1) + 'deg'); } catch (e) {} }
+    }
+  }
+  function courseUpTick() { courseUpApply(); requestAnimationFrame(courseUpTick); }
+  try { requestAnimationFrame(courseUpTick); } catch (e) {}
 
   /* ==================================================================
      THE DAYS THAT ARE WORTH MARKING
@@ -18778,9 +18945,12 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       '</g></svg>';
   }
 
+  function holidayFxOn() { return Store.get('holidayFx', true) !== false; }
+  function syncHolidayFxBtn() { const b = $('holidayFxBtn'); if (b) b.classList.toggle('off', !holidayFxOn()); }
   function showHoliday() {
     const h = holidayToday();
     if (!h) return;
+    if (!holidayFxOn()) return;   // driver turned decorations off
     const stamp = h.key + ':' + new Date().toDateString();
     if (Store.get('holidaySeen', null) === stamp) return;
     Store.set('holidaySeen', stamp);
@@ -18796,6 +18966,20 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     $('holidayX').addEventListener('click', close);
     setTimeout(close, 9000);
   }
+  /* The compass-stacked toggle: flip holiday decorations on/off, hide anything
+     already on screen, and remember the choice. */
+  (function () {
+    const b = $('holidayFxBtn');
+    if (!b) return;
+    syncHolidayFxBtn();
+    b.addEventListener('click', () => {
+      const on = !holidayFxOn();
+      Store.set('holidayFx', on);
+      syncHolidayFxBtn();
+      if (!on) { const c = $('holidayCard'); if (c) { c.classList.remove('show'); setTimeout(() => { c.innerHTML = ''; }, 300); } }
+      if (typeof showBubble === 'function') showBubble(on ? '\u{1F983} Holiday decorations on.' : 'Holiday decorations off — clear road ahead.');
+    });
+  })();
 
   /* ==================================================================
      TRAIN
@@ -36333,6 +36517,20 @@ html body.navigating.r31-menu-open #navMode #r31Compass { visibility: hidden; }
 html.wl-no3d #map3d,
 html.wl-no3d body.navigating #map3d { display:none !important; }
 html.wl-no3d body.navigating #map { display:block !important; }
+
+/* 2D course-up: while the flat map is turned to face the car's heading, oversize
+   the fixed #map past the viewport so its rotated corners fall off-screen (the
+   screen edge clips them) instead of showing blank wedges. The rotation angle
+   comes from --wl-rot, set each frame by the course-up loop. */
+html.wl-course #map{
+  inset:-32% !important;
+  transform-origin:50% 50% !important;
+  transform:rotate(var(--wl-rot,0deg)) !important;
+  will-change:transform;
+}
+/* The native Leaflet zoom buttons would be thrown off-screen by the oversize,
+   so hide them while course-up is on — the app's own recenter/compass remain. */
+html.wl-course .leaflet-control-container{ display:none !important; }
 </style>
 <style id="wlTeslaFix">
 /* --- 50/50 split, holds across widescreen + Tesla --- */
@@ -36386,6 +36584,73 @@ html.wl-no3d body.navigating #map { display:block !important; }
   #wlShell .hero{ grid-template-columns:1fr !important; height:auto !important; min-height:100svh !important; }
   #wlShell .hero-art{ min-height:42svh !important; height:42svh !important; }
   #wlShell .auth-side{ height:auto !important; }
+}
+
+/* ============================================================
+   Directions panel on a short in-car screen (Tesla minimized).
+   The panel is a fixed-height flex column; its route list (.tp-scroll) lacked
+   min-height:0, so in a flex column it couldn't shrink and the route options /
+   route types were pushed below the screen with no way to scroll to them. Give
+   it min-height:0 + real scrolling, and on short viewports compact the fixed
+   sections so the route list keeps a usable height.
+   ============================================================ */
+#tripPanel{ height:100dvh !important; height:100svh !important; }
+#tripPanel .tp-scroll{ min-height:0 !important; flex:1 1 auto !important; -webkit-overflow-scrolling:touch !important; }
+@media (max-height:700px){
+  #tripPanel .tp-head{ padding:12px 18px 10px !important; }
+  #tripPanel .tp-modes{ padding:0 15px 8px !important; }
+  #tripPanel .tp-mode{ padding-top:7px !important; padding-bottom:7px !important; }
+  #tripPanel .tp-mode .ico{ font-size:1.08rem !important; }
+  #tripPanel .tp-ends{ padding:2px 18px 10px !important; }
+  #tripPanel .tp-when{ padding:0 18px 8px !important; }
+  #tripPanel .tp-share{ padding:0 18px 10px !important; }
+  #tripPanel .tp-scroll{ min-height:40vh !important; }
+}
+@media (max-height:540px){
+  #tripPanel .tp-head{ padding:8px 16px 6px !important; }
+  #tripPanel .tp-ends{ padding:2px 16px 8px !important; }
+  #tripPanel .tp-when{ display:none !important; }   /* departure-time row: hidden so the route list wins the space */
+  #tripPanel .tp-share{ padding:0 16px 8px !important; }
+  #tripPanel .tp-share > button{ height:40px !important; }
+  #tripPanel .tp-scroll{ min-height:48vh !important; }
+}
+
+/* ============================================================
+   #6 — Holiday decorations toggle, stacked directly under the trip compass so
+   the driver can clear the turkey / seasonal art to focus on the road.
+   ============================================================ */
+body.navigating #tripLine .tl-compass-col{
+  display:flex !important; flex-direction:column !important; align-items:center !important;
+  gap:5px !important; margin-left:auto !important;
+}
+body.navigating #tripLine .tl-compass-col #tripCompass{ margin-left:0 !important; }
+#holidayFxBtn{ display:none; }
+body.navigating #holidayFxBtn{
+  display:grid !important; place-items:center !important;
+  width:30px !important; height:30px !important; min-width:30px !important; padding:0 !important;
+  border:1px solid rgba(255,196,120,.55) !important; border-radius:50% !important;
+  background:rgba(60,40,18,.82) !important; color:#ffd9a6 !important;
+  font-size:15px !important; line-height:1 !important; cursor:pointer !important;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.05),0 2px 8px rgba(0,0,0,.22);
+}
+body.navigating #holidayFxBtn.off{ opacity:.4 !important; filter:grayscale(1) !important; border-color:rgba(255,255,255,.22) !important; }
+
+/* ============================================================
+   #7 — Night 2D visibility. The night basemap was near-black, so roads vanished.
+   Lift just the 2D basemap (the MapLibre canvas inside #map, or the raster tile
+   pane) so roads read as light-grey and buildings as mid-grey. The route line,
+   car and labels live in Leaflet's overlay/marker panes, NOT here, so they keep
+   their vivid colours — only the dark map underneath gets brighter.
+   (#map3d is deliberately excluded so the 3D view is untouched.)
+   ============================================================ */
+body:not(.light-mode) #map .maplibregl-canvas{
+  filter: brightness(1.55) contrast(.9) saturate(.92) !important;
+}
+body:not(.light-mode).osm-base .leaflet-tile-pane{
+  filter: invert(1) hue-rotate(180deg) brightness(1.18) contrast(.88) saturate(.72) !important;
+}
+body:not(.light-mode):not(.osm-base):not(.openfreemap-base) .leaflet-tile-pane{
+  filter: brightness(1.5) contrast(.9) saturate(.85) !important;
 }
 </style>
 </body>
