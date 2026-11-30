@@ -7,6 +7,238 @@
 window.WAYLYN_GOOGLE_MAPS_KEY =
   window.WAYLYN_GOOGLE_MAPS_KEY || 'AIzaSyA4MujaeCFFzFazExui3czqpVoCqSjj6g8';
 </script>
+<!-- WAYLYN LIVE TRAFFIC
+     Paste your own TomTom key here ONCE (free at developer.tomtom.com) and every
+     device uses it - nobody pastes anything in the app. Leave it empty to use the
+     key that ships with the app; if no traffic service answers, WayLynQ shows
+     simulated typical traffic for the time of day, clearly labelled. -->
+<script>
+  window.WAYLYN_TOMTOM_KEY = window.WAYLYN_TOMTOM_KEY || '';
+</script>
+<script id="waylynq-voice-anywhere">
+/* ======================================================================
+   WAYLYNQ — VOICE ON EVERY BROWSER (Round 32b, item #4)
+   Loaded before everything else, so every microphone in the app — the
+   Whaly box, the Whaly chat, "Hey Whaly", the voice commands — goes
+   through this one recognizer.
+
+   • Chrome / Edge / Safari: the browser's own speech recognition.
+   • Firefox, Brave, Opera, Chromebooks behind a firewall, or ANY browser
+     where the built-in service fails ("network", "service-not-allowed"):
+     the app switches by itself to Whisper running on the device
+     (Transformers.js, downloaded once ~40 MB, then cached). The page
+     code doesn't change; it just keeps working.
+   Needs: HTTPS (or localhost), and permission to use the microphone.
+   ====================================================================== */
+(function () {
+  'use strict';
+  var Native = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  var FKEY = 'wl:stt:fallback';
+  var forced = false; try { forced = localStorage.getItem(FKEY) === '1'; } catch (e) {}
+  var hasMic = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  var V = window.WLVoice = {
+    engine: function () { return (!Native || forced) ? (hasMic ? 'whisper' : 'none') : 'browser'; },
+    nativeAvailable: !!Native,
+    secure: !!window.isSecureContext,
+    status: 'idle', lastError: '', modelState: 'not-loaded',
+    forceFallback: function (on) { forced = on !== false; try { localStorage.setItem(FKEY, forced ? '1' : '0'); } catch (e) {} },
+    diagnose: function () {
+      if (!window.isSecureContext) return 'This page is not on a secure connection (https), so browsers block the microphone. Open WayLynQ from its https address.';
+      if (!hasMic) return 'This browser has no microphone access at all.';
+      if (V.lastError === 'not-allowed') return 'The microphone is blocked for this site. Click the lock/site icon in the address bar → Microphone → Allow, then reload.';
+      if (V.lastError === 'audio-capture') return 'No microphone was found. Plug one in or check your system sound settings.';
+      if (V.engine() === 'whisper' && V.modelState === 'loading') return 'Getting on-device voice ready (one-time download)…';
+      return '';
+    },
+    _transcribe: null            // tests can replace this
+  };
+
+  /* ---------- on-device Whisper ---------- */
+  var asr = null, asrLoading = null;
+  function loadAsr() {
+    if (V._transcribe) return Promise.resolve(V._transcribe);
+    if (asr) return Promise.resolve(asr);
+    if (asrLoading) return asrLoading;
+    V.modelState = 'loading';
+    var url = window.WAYLYN_TRANSFORMERS_URL || 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1';
+    asrLoading = import(url).then(function (T) {
+      try { T.env.allowLocalModels = false; } catch (e) {}
+      var model = window.WAYLYN_WHISPER_MODEL || 'Xenova/whisper-tiny.en';
+      var opts = { dtype: 'q8' };
+      return T.pipeline('automatic-speech-recognition', model, opts);
+    }).then(function (p) {
+      asr = function (audio) { return p(audio, { chunk_length_s: 15 }).then(function (r) { return (r && (r.text || (r[0] && r[0].text))) || ''; }); };
+      V.modelState = 'ready';
+      return asr;
+    }).catch(function (e) { V.modelState = 'failed'; V.lastError = 'model'; asrLoading = null; throw e; });
+    return asrLoading;
+  }
+  V.preload = function () { return loadAsr().catch(function () {}); };
+
+  function resample(buf, from, to) {
+    if (from === to) return buf;
+    var ratio = from / to, n = Math.floor(buf.length / ratio), out = new Float32Array(n);
+    for (var i = 0; i < n; i++) {
+      var a = Math.floor(i * ratio), b = Math.min(buf.length, Math.floor((i + 1) * ratio)), s = 0;
+      for (var j = a; j < b; j++) s += buf[j];
+      out[i] = b > a ? s / (b - a) : buf[a] || 0;
+    }
+    return out;
+  }
+  var sharedStream = null;
+  function getStream() {
+    if (sharedStream && sharedStream.active) return Promise.resolve(sharedStream);
+    return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+      .then(function (s) { sharedStream = s; return s; });
+  }
+
+  function WhisperEngine(owner) {
+    this.o = owner; this.stopped = false; this.ctx = null; this.node = null; this.src = null;
+    this.results = []; this.busy = false; this.started = false;
+  }
+  WhisperEngine.prototype.start = function () {
+    var self = this, o = this.o;
+    loadAsr().catch(function () {});           // start the download right away, in parallel
+    getStream().then(function (stream) {
+      if (self.stopped) return;
+      var AC = window.AudioContext || window.webkitAudioContext;
+      var ctx = self.ctx = new AC();
+      if (ctx.state === 'suspended' && ctx.resume) ctx.resume().catch(function () {});
+      V._ctx = ctx;
+      var src = self.src = ctx.createMediaStreamSource(stream);
+      var node = self.node = (ctx.createScriptProcessor || ctx.createJavaScriptNode).call(ctx, 4096, 1, 1);
+      var rate = ctx.sampleRate, floor = 0.006, seg = [], speaking = false, silentFor = 0, heardAny = false, waited = 0;
+      src.connect(node); node.connect(ctx.destination);
+      self.started = true; V.status = 'listening';
+      if (o.onstart) o.onstart({ type: 'start' });
+      if (o.onaudiostart) o.onaudiostart({ type: 'audiostart' });
+      node.onaudioprocess = function (ev) {
+        if (self.stopped) return;
+        var x = ev.inputBuffer.getChannelData(0), sum = 0;
+        for (var i = 0; i < x.length; i++) sum += x[i] * x[i];
+        var rms = Math.sqrt(sum / x.length), dt = x.length / rate;
+        V.level = rms; V.frames = (V.frames || 0) + 1;
+        if (!speaking) floor = floor * 0.95 + Math.min(rms, 0.05) * 0.05;          // learn the room
+        var loud = rms > Math.max(0.012, floor * 2.6);
+        if (loud) { if (!speaking) { speaking = true; seg = []; if (o.onspeechstart) o.onspeechstart({}); } silentFor = 0; heardAny = true; }
+        if (speaking) {
+          seg.push(new Float32Array(x));
+          if (!loud) silentFor += dt;
+          var segLen = seg.length * dt;
+          if (silentFor > 0.9 || segLen > 9) {
+            speaking = false; silentFor = 0;
+            var all = new Float32Array(seg.reduce(function (n, a) { return n + a.length; }, 0)), off = 0;
+            seg.forEach(function (a) { all.set(a, off); off += a.length; }); seg = [];
+            if (segLen > 0.45) self.emit(resample(all, rate, 16000));
+            if (!o.continuous) self.finishSoon = true;
+          }
+        } else if (!o.continuous && !heardAny) {
+          waited += dt;
+          if (waited > 8) { self.fail('no-speech'); }
+        }
+      };
+    }).catch(function (e) {
+      var name = (e && e.name) || '';
+      self.fail(/NotAllowed|Security|Permission/i.test(name) ? 'not-allowed' : /NotFound|Overconstrained/i.test(name) ? 'audio-capture' : 'audio-capture');
+    });
+  };
+  WhisperEngine.prototype.emit = function (audio) {
+    var self = this, o = this.o;
+    if (self.busy && o.continuous) return;     // still reading the last phrase; drop this one
+    self.busy = true; V.status = 'thinking';
+    loadAsr().then(function (fn) { return fn(audio); }).then(function (text) {
+      self.busy = false; V.status = 'listening';
+      text = String(text || '').replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!text || /^[.\s]*$/.test(text)) { if (self.finishSoon) self.end(); return; }
+      var alt = { transcript: text, confidence: 0.85 };
+      var res = [alt]; res.isFinal = true; res.item = function (i) { return res[i]; };
+      self.results.push(res);
+      var list = self.results.slice(); list.item = function (i) { return list[i]; };
+      if (o.onresult) o.onresult({ type: 'result', resultIndex: self.results.length - 1, results: list });
+      if (self.finishSoon) self.end();
+    }).catch(function () {
+      self.busy = false;
+      self.fail('network');
+    });
+  };
+  WhisperEngine.prototype.fail = function (code) {
+    if (this.stopped) return;
+    V.lastError = code;
+    if (this.o.onerror) this.o.onerror({ type: 'error', error: code, message: code });
+    this.end();
+  };
+  WhisperEngine.prototype.end = function () {
+    if (this.stopped) return;
+    this.stopped = true; V.status = 'idle';
+    try { if (this.node) { this.node.onaudioprocess = null; this.node.disconnect(); } if (this.src) this.src.disconnect(); if (this.ctx) this.ctx.close(); } catch (e) {}
+    if (this.o.onend) this.o.onend({ type: 'end' });
+  };
+  WhisperEngine.prototype.stop = function () { if (this.started && !this.busy) this.end(); else { this.finishSoon = true; var s = this; setTimeout(function () { s.end(); }, 4000); } };
+  WhisperEngine.prototype.abort = function () { this.end(); };
+
+  /* ---------- the recognizer every part of the app uses ---------- */
+  var SWITCH_ON = { 'network': 1, 'service-not-allowed': 1, 'language-not-supported': 1, 'bad-grammar': 1 };
+  function HybridSR() {
+    this.continuous = false; this.interimResults = false; this.lang = 'en-US'; this.maxAlternatives = 1; this.grammars = null;
+    this.onresult = this.onerror = this.onend = this.onstart = this.onspeechstart = this.onspeechend = this.onaudiostart = this.onaudioend = this.onnomatch = this.onsoundstart = this.onsoundend = null;
+    this._eng = null; this._swapping = false; this._listeners = {};
+  }
+  HybridSR.prototype.addEventListener = function (t, fn) { (this._listeners[t] = this._listeners[t] || []).push(fn); };
+  HybridSR.prototype.removeEventListener = function (t, fn) { var a = this._listeners[t] || []; var i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); };
+  HybridSR.prototype._fire = function (t, e) { var h = this['on' + t]; if (h) try { h.call(this, e); } catch (x) { console.error(x); } (this._listeners[t] || []).forEach(function (fn) { try { fn(e); } catch (x) {} }); };
+  HybridSR.prototype._proxy = function () {
+    var self = this, P = { continuous: this.continuous, interimResults: this.interimResults, lang: this.lang };
+    ['result', 'error', 'end', 'start', 'speechstart', 'speechend', 'audiostart', 'audioend', 'nomatch', 'soundstart', 'soundend'].forEach(function (t) {
+      P['on' + t] = function (e) { self._onEngine(t, e); };
+    });
+    return P;
+  };
+  HybridSR.prototype._onEngine = function (t, e) {
+    if (t === 'error') {
+      var code = e && e.error;
+      V.lastError = code || '';
+      if (this._engKind === 'browser' && SWITCH_ON[code] && hasMic) {
+        /* the browser's speech service isn't reachable here → on-device from now on */
+        V.forceFallback(true); this._swapping = true;
+        var self = this;
+        setTimeout(function () { self._swapping = false; self._startWhisper(); }, 0);
+        return;
+      }
+    }
+    if (t === 'end' && this._swapping) return;
+    if (t === 'result') V.lastError = '';
+    this._fire(t, e);
+  };
+  HybridSR.prototype._startWhisper = function () {
+    this._engKind = 'whisper';
+    var P = this._proxy();
+    this._eng = new WhisperEngine(P);
+    this._eng.start();
+  };
+  HybridSR.prototype.start = function () {
+    if (this._eng && !this._eng.stopped && this._engKind === 'whisper') throw new DOMException('already started', 'InvalidStateError');
+    if (Native && !forced) {
+      this._engKind = 'browser';
+      var r = new Native(), P = this._proxy();
+      r.continuous = this.continuous; r.interimResults = this.interimResults; r.lang = this.lang; r.maxAlternatives = this.maxAlternatives;
+      Object.keys(P).forEach(function (k) { if (k.indexOf('on') === 0) r[k] = P[k]; });
+      this._eng = r;
+      r.start();
+      return;
+    }
+    if (!hasMic) { var self = this; setTimeout(function () { V.lastError = 'audio-capture'; self._fire('error', { error: 'audio-capture' }); self._fire('end', {}); }, 0); return; }
+    this._startWhisper();
+  };
+  HybridSR.prototype.stop = function () { if (this._eng) try { this._eng.stop(); } catch (e) {} };
+  HybridSR.prototype.abort = function () { if (this._eng) try { (this._eng.abort || this._eng.stop).call(this._eng); } catch (e) {} };
+
+  if (Native || hasMic) {
+    window.SpeechRecognition = HybridSR;
+    window.webkitSpeechRecognition = HybridSR;
+  }
+})();
+</script>
+
 <!-- WAYLYN MAPBOX 3D BUILDINGS
      Create a public Mapbox access token and paste it below.
      This token is used only for Mapbox vector tiles in the 3D navigation map. -->
@@ -8297,7 +8529,7 @@ body.light-mode .wl27-note { background: rgba(0, 0, 0, .035); }
     <section class="sec white" id="aiPlanner">
       <div class="wrap">
         <div class="sec-h">
-          <span class="soon-pill">Coming soon</span>
+          <button type="button" class="r32-try-ai" data-go="maps" data-r32ai="1">&#128011; Try it now on the map</button>
           <h2>&#128011; Meet Whaly &mdash; One-Prompt AI Planner</h2>
           <p>Say the whole journey in a single line. WayLynQ finds the route, slots in the stops, sets the travel mode, the map layers and the voice &mdash; then tells you every step it took.</p>
         </div>
@@ -8420,7 +8652,7 @@ body.light-mode .wl27-note { background: rgba(0, 0, 0, .035); }
             <li><a href="#/planner" data-go="planner">Trip Planner</a></li>
             <li><a href="#/nearby" data-go="nearby">Nearby</a></li>
             <li><a href="#/landing" data-go="landing">Features</a></li>
-            <li><span class="foot-soon">One-Prompt AI Planner &middot; coming soon</span></li>
+            <li><a href="#/maps" data-go="maps" data-r32ai="1">One-Prompt AI Planner</a></li>
           </ul></div>
           <div><h4>Built on</h4><ul>
             <li><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></li>
@@ -8652,7 +8884,7 @@ body.light-mode .wl27-note { background: rgba(0, 0, 0, .035); }
   </select>
   <button id="themeToggle" class="ctl" type="button" title="Light / dark">&#9789;</button>
   <button id="wlMenuBtn" class="ctl" type="button" title="Trip Planner and Nearby"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" style="vertical-align:middle"><path d="M4 7h16M4 12h16M4 17h16"/></svg><span class="ctl-label">Menu</span></button>
-  <button id="clearBtn" class="ctl" type="button">Clear</button>
+  <button id="clearBtn" class="ctl" type="button" title="Clear the trip, the map and the Whaly box">Clear trip</button>
 </div>
 
 <div id="hint">Search a place, long-press the map to drop a pin, or ask WayLynQ out loud.</div>
@@ -14582,6 +14814,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
   // Shown when the search box is focused but empty, so a trip you have
   // already taken is one tap away.
   function renderRecentList() {
+    hideSuggestions(); return;   /* Round 32b: recent searches removed */
     const list = loadRecents();
     if (!list.length) { hideSuggestions(); return; }
     suggestions = list.map((r) => ({ lat: r.lat, lng: r.lng, name: r.name, label: r.label, category: r.category, tags: {}, source: 'recent' }));
@@ -14819,16 +15052,17 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
 
     const scroll = $('tpScroll');
     if (!allRoutes.length || !destPlace) {
-      const recents = loadRecents();
-      scroll.innerHTML = '<div class="tp-section-head">Recent searches</div>' +
-        (recents.length
-          ? recents.slice(0, 8).map((r, i) => '<div class="tp-stop" data-rec="' + i + '" style="cursor:pointer"><span style="width:22px;text-align:center">\u{1F553}</span>' +
-              '<span class="panel-item-text">' + esc(r.name) + '<span class="sub">' + esc(r.label || '') + '</span></span>' +
+      /* Round 32b: only RECENT TRIPS (finished drives) here, no recent searches. */
+      const trips = (Store.get('history', []) || []).slice(0, 8);
+      scroll.innerHTML = '<div class="tp-section-head">Recent trips</div>' +
+        (trips.length
+          ? trips.map((t, i) => '<div class="tp-stop" data-trip="' + i + '" style="cursor:pointer"><span style="width:22px;text-align:center">\u{1F553}</span>' +
+              '<span class="panel-item-text">' + esc(String(t.toLabel || '').split(',')[0]) + '<span class="sub">' + esc((t.miles != null ? t.miles + ' mi \u00b7 ' : '') + (t.mins != null ? t.mins + ' min' : '')) + '</span></span>' +
               '<span class="icon-act">\u{1F9ED}</span></div>').join('')
-          : '<div class="panel-empty" style="padding:10px 16px">Nothing yet. Search a place, or long-press the map to drop a pin, and it will show up here for next time.</div>');
-      scroll.querySelectorAll('[data-rec]').forEach((el) => el.addEventListener('click', () => {
-        const r = loadRecents()[parseInt(el.dataset.rec, 10)];
-        routeTo({ lat: r.lat, lng: r.lng, name: r.name, label: r.label, category: r.category, tags: {} });
+          : '<div class="panel-empty" style="padding:10px 16px">No trips yet. Finished drives show up here so you can take them again in one tap.</div>');
+      scroll.querySelectorAll('[data-trip]').forEach((el) => el.addEventListener('click', () => {
+        const t = (Store.get('history', []) || [])[parseInt(el.dataset.trip, 10)];
+        if (t) routeTo({ lat: t.lat, lng: t.lng, name: t.toLabel, label: t.toLabel, tags: {} });
       }));
       $('tpLeaveBy').textContent = '';
       return;
@@ -15015,12 +15249,12 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     }, 260);
     input.addEventListener('input', () => {
       const v = input.value.trim();
-      if (v.length < 3) { draw(loadRecents().map((r) => ({ lat: r.lat, lng: r.lng, name: r.name, label: r.label, category: r.category, tags: {} })), 'Recent searches'); return; }
+      if (v.length < 3) { hide(); return; }   /* Round 32b: no recent-searches list over the fields */
       run(v);
     });
     input.addEventListener('focus', () => {
       const v = input.value.trim();
-      if (v.length < 3) draw(loadRecents().map((r) => ({ lat: r.lat, lng: r.lng, name: r.name, label: r.label, category: r.category, tags: {} })), 'Recent searches');
+      if (v.length < 3) hide();
       else run(v);
     });
     input.addEventListener('blur', () => setTimeout(hide, 170));
@@ -16760,6 +16994,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       'Times assume the estimated traffic shown above.</div>';
     const mb = $('tsMore');
     if (mb) mb.addEventListener('click', () => { tsExpanded = !tsExpanded; openTripSheet(); });
+    try { r32DecorateTripSheet(items, remain, arriveAt); } catch (e) { console.warn('trip sheet', e); }
     $('tripSheet').classList.add('show');
   }
 
@@ -28405,6 +28640,9 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
 
   /* ---- helpers the in-place edits above call (hoisted to closure scope) ---- */
   let r32EtaPrev = null;
+  /* Google's own traffic-aware answer for the trip still ahead (Routes API,
+     same key as the 3D tiles). Used for timing when it is available. */
+  let r32G = { at: 0, remain: null, along: 0, plannedAt: 0, err: null, dead: false, busy: false, src: null };
   /* Time left, the way Google/Waze do it: the next ~2.5 km at the pace the
      car is actually doing, everything after that at the MEASURED speed of
      each stretch (live traffic), or at the router's time × realism when no
@@ -28435,6 +28673,13 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
         }
         if (flow) farT *= weatherFactor();
         est = nearT + farT;
+        /* Google's live time for the remaining trip, carried forward by how much
+           of the planned trip has been driven since it was asked. */
+        if (r32G.remain && Date.now() - r32G.at < 6 * 60000 && r32G.plannedAt > 0) {
+          const plannedNow = Math.max(0, navTotalDur - plannedDurationAt(along));
+          const gNow = r32G.remain * (plannedNow / r32G.plannedAt);
+          if (isFinite(gNow) && gNow > 0) est = 0.75 * gNow + 0.25 * est;
+        }
       }
       const now = Date.now();
       if (r32EtaPrev && now - r32EtaPrev.t < 60000 && along >= r32EtaPrev.along - 150) {
@@ -28446,6 +28691,50 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       r32EtaPrev = { t: now, v: est, along: along };
     } catch (e) { /* fall back to the original estimate */ }
     return est;
+  }
+
+  /* Detailed trip (during navigation), laid out the way Google Maps does it:
+     one line of duration + miles, arrival and the road it goes by, a quiet
+     traffic line, compact turn rows, and the destination at the bottom. */
+  function r32DecorateTripSheet(items, remain, arriveAt) {
+    const name = destPlace ? String(destPlace.name || destPlace.label || 'Destination').split(',')[0] : 'Destination';
+    const addr = destPlace ? String(destPlace.fullAddress || destPlace.address || destPlace.label || '') : '';
+    const secs = Math.max(0, (arriveAt - Date.now()) / 1000);
+    let acc = 0, heavy = 0, mod = 0, seen = 0;
+    (trafficSegments || []).forEach((seg) => {
+      const len = segMeters(seg), start = acc; acc += len;
+      if (acc < traveledMeters) return;
+      const use = Math.min(len, acc - Math.max(start, traveledMeters));
+      if (!(use > 0)) return;
+      seen += use; if (seg.level === 'heavy') heavy += use; else if (seg.level === 'moderate') mod += use;
+    });
+    const live = !!(trafficLive && seen);
+    const cls = !live ? '' : heavy / seen > 0.12 ? 'r32-heavy' : (heavy + mod) / seen > 0.2 ? 'r32-slow' : 'r32-clear';
+    const route = allRoutes[activeRouteIndex];
+    const via = route ? String(routeVia(route) || '').replace(/^via\s+/i, '') : '';
+    $('tsTitle').innerHTML = '<span class="r32-ts-k">To</span> <span class="r32-ts-dest" title="' + esc(addr || name) + '">' + esc(name) + '</span>';
+    $('tsKpis').innerHTML = '<div class="r32-ts-dur ' + cls + '"><b>' + esc(fmtDuration(secs)) + '</b> <span>(' + toMiles(remain).toFixed(1) + ' miles)</span></div>' +
+      '<div class="r32-ts-sub">Arrive ' + esc(fmtClock(arriveAt)) + (via ? ' · via ' + esc(via) : '') + '</div>';
+    const W = window.WayLynRound32 || {};
+    if (!live) {
+      const why = !TRAFFIC_KEY ? 'Traffic is switched off — tap Traffic to turn it on.'
+        : (W.ttErr ? 'Live traffic didn’t load (' + W.ttErr + (/40[13]/.test(W.ttErr) ? ' — the TomTom key was refused or is over its daily limit' : '') + '). Times assume normal traffic.'
+          : 'Waiting for live traffic… times assume normal traffic until it arrives.');
+      $('tsTraffic').innerHTML = '<div class="r32-ts-note">⚠ ' + esc(why) + '</div>';
+    } else {
+      const src = W.src ? ' · ' + W.src : '';
+      $('tsTraffic').innerHTML = '<div class="r32-ts-bar"><i style="flex:' + Math.max(1, seen - heavy - mod) + ';background:var(--traffic-clear)"></i><i style="flex:' + mod + ';background:var(--traffic-mod)"></i><i style="flex:' + heavy + ';background:var(--traffic-heavy)"></i></div>' +
+        '<div class="r32-ts-tline">' + (heavy + mod > 0 ? (heavy > mod ? 'Heavy' : 'Slow') + ' traffic on ' + Math.round((heavy + mod) / seen * 100) + '% of the way' : 'Traffic is light') +
+        (W.src === 'Simulated' ? ' · simulated for this time of day (no live feed answered)' : ' · live' + esc(src)) + '</div>';
+    }
+    const body = $('tsBody');
+    if (body && !body.querySelector('.r32-ts-destfoot')) {
+      const foot = document.createElement('div');
+      foot.className = 'r32-ts-destfoot';
+      foot.innerHTML = '<b>' + esc(name) + '</b>' + (addr && addr !== name ? '<span>' + esc(addr) + '</span>' : '');
+      const src = body.querySelector('.ts-src');
+      body.insertBefore(foot, src || null);
+    }
   }
 
   /* Overseas = not on the same road-connected landmass. Countries are read
@@ -28632,13 +28921,20 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       if (!row) { row = el('div', { id: 'r32AiActs', class: 'r32-ai-acts' }); field.after(row); }
       if (mic.parentNode !== row) row.appendChild(mic);
       if (go.parentNode !== row) row.appendChild(go);
+      /* Round 32b: mic · Plan Trip · Recent trips on ONE line; the list opens below. */
       if (!$('r32AiHist')) {
         const wrap = el('div', { class: 'r32-ai-hist' });
-        const hb = el('button', { id: 'r32AiHist', type: 'button', class: 'r32-hist-btn' }, '🕘 Trip History');
+        const hb = el('button', { id: 'r32AiHist', type: 'button', class: 'r32-hist-btn' }, '🕘 Recent trips');
         const box = el('div', { id: 'r32AiHistBox', class: 'r32-histbox' }); box.hidden = true;
         hb.addEventListener('click', () => toggleHistory('r32AiHistBox', hb));
-        wrap.appendChild(hb); wrap.appendChild(box);
+        row.appendChild(hb);
+        wrap.appendChild(box);
         row.after(wrap);
+      } else if ($('r32AiHist').parentNode !== row) row.appendChild($('r32AiHist'));
+      /* Plan Trip stays tappable while a plan is being worked out, so "never mind" can be sent */
+      if (go && !go.dataset.r32mo) {
+        go.dataset.r32mo = '1';
+        new MutationObserver(() => { if (go.disabled) go.disabled = false; }).observe(go, { attributes: true, attributeFilter: ['disabled'] });
       }
       const hide = $('aiHide');
       if (hide && !hide.dataset.r32) { hide.dataset.r32 = '1'; hide.addEventListener('click', () => { dockDismissed = true; }); }
@@ -28649,12 +28945,8 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     function histHtml() {
       const list = Store.get('history', []) || [];
       const rec = Store.get('recents', []) || [];
-      if (!list.length) {
-        if (!rec.length) return '<div class="r32-hist-empty">No trips yet. Finished drives are saved here automatically.</div>';
-        return '<div class="r32-hist-sub">No finished drives yet — recent destinations:</div>' + rec.slice(0, 8).map((r, i) =>
-          '<div class="r32-hist-row"><span class="r32-hist-ico">📍</span><span class="r32-hist-txt"><b>' + esc(String(r.name || r.label).split(',')[0]) + '</b><small>' + esc(r.label || '') + '</small></span>' +
-          '<button type="button" data-r32rec="' + i + '">Go</button></div>').join('');
-      }
+      if (!list.length) return '<div class="r32-hist-empty">No trips yet. Finished drives are saved here automatically.</div>';
+      void rec;
       return list.slice(0, 15).map((t, i) => {
         const when = new Date(t.at).toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + fmtClock(t.at);
         return '<div class="r32-hist-row"><span class="r32-hist-ico">🕘</span><span class="r32-hist-txt"><b>' + esc(String(t.toLabel).split(',')[0]) + '</b>' +
@@ -28726,8 +29018,11 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     ==================================================================== */
     const TKEY = 'waylyn:r32:trafficOn';
     const trafficOn = () => { try { return localStorage.getItem(TKEY) !== 'false'; } catch (e) { return true; } };
-    const builtinKey = () => { try { const k = JSON.parse(localStorage.getItem('waylyn:trafficKey')); if (k) return k; } catch (e) {} return TRAFFIC_KEY_BUILTIN; };
-    if (trafficOn()) { if (!TRAFFIC_KEY) TRAFFIC_KEY = builtinKey(); } else TRAFFIC_KEY = '';
+    /* Key order: the one set once at the top of the file (WAYLYN_TOMTOM_KEY), then one
+       saved on this device, then the key that ships with the app. */
+    const fileKey = () => String(window.WAYLYN_TOMTOM_KEY || '').trim();
+    const builtinKey = () => { if (fileKey() && !/PASTE/i.test(fileKey())) return fileKey(); try { const k = JSON.parse(localStorage.getItem('waylyn:trafficKey')); if (k) return k; } catch (e) {} return TRAFFIC_KEY_BUILTIN; };
+    if (trafficOn()) { if (!TRAFFIC_KEY || (fileKey() && !/PASTE/i.test(fileKey()))) TRAFFIC_KEY = builtinKey(); } else TRAFFIC_KEY = '';
 
     sampleLiveTraffic = async function r32SampleLiveTraffic(coords, opts) {
       opts = opts || {};
@@ -28753,9 +29048,10 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
             const f = dd && dd.flowSegmentData;
             if (!f || !f.freeFlowSpeed) return null;
             return { at: p.at, ratio: f.roadClosure ? 0 : f.currentSpeed / f.freeFlowSpeed, speed: f.currentSpeed, free: f.freeFlowSpeed, conf: f.confidence };
-          }).catch(() => null);
+          }).catch((e) => { R32.ttErr = String((e && e.message) || e); R32.ttErrAt = Date.now(); return null; });
         const got = (await Promise.all(picks.map(one))).filter(Boolean);
         if (!got.length) return liveFlow;
+        R32.ttErr = null; R32.src = 'TomTom';
         const keep = (opts.merge && liveFlow) ? liveFlow.filter((f) => f.at < from - 200 || f.at > to + 200) : [];
         liveFlow = keep.concat(got).sort((a, b) => a.at - b.at);
         R32.trafficAt = Date.now();
@@ -28769,7 +29065,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       const on = !!TRAFFIC_KEY;
       b.classList.toggle('active', on);
       const l = b.querySelector('.qr-label');
-      if (l) l.textContent = on ? (trafficLive ? 'Traffic live' : 'Traffic on') : 'Traffic off';
+      if (l) l.textContent = on ? (trafficLive ? (R32.src === 'Simulated' ? 'Traffic (sim)' : 'Traffic live') : 'Traffic on') : 'Traffic off';
       b.title = on ? 'Live traffic is on — tap to hide it' : 'Traffic is off — tap to show live traffic';
     };
     syncTrafficLegend = function r32SyncTrafficLegend() {
@@ -28779,11 +29075,81 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
         ? '<span class="tk"><span class="tk-bar" style="background:var(--traffic-clear)"></span>Clear</span>' +
           '<span class="tk"><span class="tk-bar" style="background:var(--traffic-mod)"></span>Slow</span>' +
           '<span class="tk"><span class="tk-bar" style="background:var(--traffic-heavy)"></span>Heavy</span>' +
-          (trafficLive ? '<span class="tk tk-live">● live</span>' : '')
+          (trafficLive ? (R32.src === 'Simulated' ? '<span class="tk tk-live">● simulated</span>' : '<span class="tk tk-live">● live</span>') : '')
         : '<span class="tk tk-off">Traffic off · tap Traffic to show it</span>';
     };
+    const gKey = () => (window.WAYLYN_GOOGLE_MAPS_KEY || '').trim();
+    function speedRatio(sp) { return sp === 'TRAFFIC_JAM' ? 0.3 : sp === 'SLOW' ? 0.62 : 1; }
+    /* One Routes API call: Google's traffic time for from→to, plus slow/jam
+       stretches turned into the same samples the TomTom feed produces. */
+    async function googleTraffic(from, to, alongOffset, oursLeft) {
+      if (r32G.dead || r32G.busy || !gKey() || !from || !to) return null;
+      r32G.busy = true;
+      try {
+        const c = new AbortController(); const tm = setTimeout(() => c.abort(), 6000);
+        const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+          method: 'POST', signal: c.signal,
+          headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': gKey(),
+            'X-Goog-FieldMask': 'routes.duration,routes.staticDuration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.travelAdvisory.speedReadingIntervals' },
+          body: JSON.stringify({ origin: { location: { latLng: { latitude: from.lat, longitude: from.lng } } }, destination: { location: { latLng: { latitude: to.lat, longitude: to.lng } } },
+            travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE', extraComputations: ['TRAFFIC_ON_POLYLINE'], polylineQuality: 'OVERVIEW' })
+        });
+        clearTimeout(tm);
+        if (!res.ok) { r32G.err = 'Google HTTP ' + res.status; if (res.status === 400 || res.status === 403 || res.status === 404) r32G.dead = true; return null; }
+        const j = await res.json();
+        const r = j && j.routes && j.routes[0];
+        if (!r || !r.duration) return null;
+        r32G.remain = parseFloat(r.duration); r32G.at = Date.now(); r32G.err = null;
+        r32G.along = alongOffset || 0;
+        r32G.plannedAt = Math.max(1, navTotalDur ? navTotalDur - plannedDurationAt(alongOffset || 0) : 1);
+        R32.gStatic = parseFloat(r.staticDuration) || null;
+        const pts = r.polyline && r.polyline.encodedPolyline ? decodePolyline(r.polyline.encodedPolyline, 5) : [];
+        const ints = (r.travelAdvisory && r.travelAdvisory.speedReadingIntervals) || [];
+        if (pts.length < 2) return [];
+        const cum = [0];
+        for (let i = 1; i < pts.length; i++) cum[i] = cum[i - 1] + haversine({ lat: pts[i - 1][0], lng: pts[i - 1][1] }, { lat: pts[i][0], lng: pts[i][1] });
+        const gTot = cum[cum.length - 1] || 1, scale = (oursLeft || gTot) / gTot;
+        const out = [];
+        (ints.length ? ints : [{ startPolylinePointIndex: 0, endPolylinePointIndex: pts.length - 1, speed: 'NORMAL' }]).forEach((iv) => {
+          const a = cum[iv.startPolylinePointIndex || 0] || 0, b = cum[Math.min(pts.length - 1, iv.endPolylinePointIndex || pts.length - 1)] || gTot;
+          for (let x = a + 400; x < b || x === a + 400; x += 1000) out.push({ at: (alongOffset || 0) + Math.min(x, b) * scale, ratio: speedRatio(iv.speed), speed: null, src: 'google' });
+        });
+        return out;
+      } catch (e) { r32G.err = 'Google: ' + String((e && e.message) || e); return null; }
+      finally { r32G.busy = false; }
+    }
+    R32.googleState = () => Object.assign({}, r32G);
+    let gAt = 0;
+    async function googleFallback(force) {
+      if (!TRAFFIC_KEY || r32G.dead || !gKey()) return null;
+      if (LAB.on && LAB.opt && LAB.opt.speed > 1) return null;
+      if (!force && Date.now() - gAt < 180000) return null;
+      gAt = Date.now();
+      if (navActive() && navCoords && navCoords.length > 1 && destPlace) {
+        const p = lastNavPos || livePosition; if (!p) return null;
+        const left = Math.max(0, (navTotalDist || 0) - (navDistAlong || 0));
+        const tomtomOk = !R32.ttErr && liveFlow && liveFlow.some((f) => f.src !== 'google');
+        const s = await googleTraffic(p, destPlace, navDistAlong || 0, left);
+        if (s && s.length && !tomtomOk) {        // TomTom down → Google colours the road too
+          liveFlow = s.slice().sort((a, b) => a.at - b.at);
+          R32.src = 'Google';
+          return s;
+        }
+        return null;
+      }
+      const route = allRoutes[activeRouteIndex];
+      if (!route || !originPlace || !destPlace) return null;
+      const tomtomOk0 = !R32.ttErr && liveFlow && liveFlow.some((f) => f.src !== 'google');
+      const s = await googleTraffic(originPlace, destPlace, 0, route.distance);
+      if (s && s.length && !tomtomOk0) { liveFlow = s; R32.src = 'Google'; return s; }
+      return null;
+    }
     async function refreshTraffic(force) {
       if (!TRAFFIC_KEY) return;
+      if (!navActive() && (!liveFlow || !liveFlow.length)) {
+        const route0 = allRoutes[activeRouteIndex];
+        if (route0) { const s0 = await sampleLiveTraffic(route0.coords, { force: !!force }); if (!s0 || !s0.length) { const gs = await googleFallback(true); if (gs && gs.length && allRoutes[activeRouteIndex] === route0) { trafficLive = true; g('paint g', () => renderRoutes(true, liveFlow)); syncTrafficButton(); syncTrafficLegend(); return; } } }
+      }
       if (navActive() && navCoords && navCoords.length > 1) { await aheadTraffic(true); return; }
       const route = allRoutes[activeRouteIndex];
       if (!route) return;
@@ -28827,6 +29193,8 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     let aheadAt = 0, farAt = 0;
     async function aheadTraffic(force) {
       if (!TRAFFIC_KEY || !navActive() || !navCoords || navCoords.length < 2) return;
+      if (!force && LAB.on && LAB.opt && LAB.opt.speed > 1) return;   // don't spend API calls on a fast-forwarded test
+      if (force) r32G.remain = null;
       const now = Date.now();
       const total = navTotalDist || 0, at = navDistAlong || 0;
       let got = null;
@@ -28838,6 +29206,10 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
         farAt = now;
         got = await sampleLiveTraffic(navCoords, { force: true, merge: true, from: at + 20000, to: total, n: 10 }) || got;
       }
+      /* Google's traffic time for the rest of the trip every 3 min (timing),
+         and its slow/jam stretches whenever TomTom isn't answering. */
+      const gs = await googleFallback(!!force);
+      if (!got && gs && gs.length) got = liveFlow;
       if (got && navActive()) {
         trafficLive = true;
         g('nav traffic', () => renderRoutes(true));
@@ -28956,7 +29328,12 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
         const ov = await r32IsOverseas(from, to);
         if (ov && ov.overseas) { goFly(from, to, ov); const e = new Error('overseas'); e.wlOverseas = true; throw e; }
       }
-      try { return await prevPlanRoute.apply(this, arguments); }
+      try {
+        const out = await prevPlanRoute.apply(this, arguments);
+        /* If TomTom doesn't answer for the new route, try Google's traffic a moment later. */
+        setTimeout(() => { if (!trafficLive && TRAFFIC_KEY && !navActive()) g('traffic retry', () => refreshTraffic(true).then(() => { if (!trafficLive && liveFeedDown()) applySimulated(); })); }, 2500);
+        return out;
+      }
       catch (e) {
         /* Only a real "no road between these points" — never a slow or offline router. */
         const noRoad = e && (e.wlKind === 'error' || /no route|NoRoute|HTTP 400/i.test(e.message || '')) && !/did not answer|could not reach/i.test(e.message || '');
@@ -29076,6 +29453,8 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     async function brain(raw) {
       const t = norm32(raw);
       if (!t) return null;
+      const dlg = g('dialogue', () => dialogue(raw), null);
+      if (dlg) { if (dlg.listen) followUp(9000); return dlg; }
       let m;
       /* ---- weather / forecast ---- */
       if (/\b(weather|forecast|rain(ing|y)?|snow(ing|y)?|temperature|umbrella|how (cold|hot|warm)|degrees|sunny|cloudy|storm(s|y)?|windy|humid(ity)?|fog(gy)?|ice|icy|hail)\b/.test(t)
@@ -29086,7 +29465,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
         else if (/\btomorrow\b/.test(t)) hours = 24 + 21 - new Date().getHours();
         else if (/\b(now|right now|currently|outside)\b/.test(t) && !/forecast/.test(t)) hours = 3;
         let where = null, p = null;
-        if (/\b(at (my |the )?destination|when i (get|arrive)|over there|where i'?m going)\b/.test(t) && destPlace) { p = destPlace; where = String(destPlace.name || destPlace.label).split(',')[0]; }
+        if (/\b(at (my |the )?destination|when i (get|arrive)|over there|there|where i'?m going)\b/.test(t) && destPlace) { p = destPlace; where = String(destPlace.name || destPlace.label).split(',')[0]; }
         else if ((m = t.match(/\b(?:in|at|for|near|around)\s+([a-z][a-z .,'-]{2,40}?)(?:\s+(?:for|over|in|during|this|tonight|tomorrow|today|next|now|right)\b.*)?$/)) &&
                  !/^(the next|next|the|my area|my location|here|this area|\d)/.test(m[1])) {
           const pl = await geocodeLoose(m[1].trim());
@@ -29255,10 +29634,33 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     const prevAiRun = aiRun;
     aiRun = async function r32AiRun(text) {
       text = String(text || '').trim();
-      if (!text || aiBusy) return;
-      if (!isGeneral(text)) return prevAiRun.apply(this, arguments);
+      if (!text) return;
+      /* conversation control ("never mind", "instead", "close") works even while a plan is still being worked out */
+      const dlg = g('dialogue', () => dialogue(text), null);
+      if (dlg) {
+        aiReset(); d.body.classList.add('r28-ai-active');
+        $('aiOut').insertAdjacentHTML('beforeend', '<div class="r32-answer"><span class="r32-ans-ico" aria-hidden="true">🐋</span><div class="r32-ans-body"><div class="r32-ans-text">' + esc(dlg.text) + '</div></div></div>');
+        whalySpeak(dlg.speak != null ? dlg.speak : dlg.text);
+        if (dlg.listen) followUp(9000);
+        return;
+      }
+      if (aiBusy) return;
+      if (!isGeneral(text)) {
+        const seq = ++CONVO.seq;
+        const out = await prevAiRun.apply(this, arguments);
+        if (seq <= CONVO.cancelSeq) {
+          g('cancelled plan', () => {
+            if (!navActive()) quietClear();
+            const box = $('aiOut'); if (box) Array.from(box.children).forEach((c) => { if (!c.classList.contains('r32-answer')) c.remove(); });
+            const ft = $('aiFoot'); if (ft) ft.innerHTML = '';
+          });
+          return out;
+        }   // "never mind" arrived while it was planning
+        g('after plan', () => afterPlanned(text));
+        return out;
+      }
       aiBusy = true;
-      const go = $('aiGo'); if (go) go.disabled = true;
+      const go = $('aiGo');
       const t0 = performance.now();
       try {
         aiReset();
@@ -29280,23 +29682,37 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
         ans.setAttribute('data-ms', R32.lastLatencyMs);
         whalySpeak(res.speak != null ? res.speak : res.text);
       } catch (e) { aiSay('warn', 'I couldn’t answer that just now.'); }
-      finally { aiBusy = false; if (go) go.disabled = false; }
+      finally { aiBusy = false; void go; }
     };
 
     /* Wake word from the Whaly module lands here: on the map it goes into
        the prompt box (or a quiet toast while driving) instead of a modal. */
-    R32.handleWake = (cmd) => {
+    R32.handleWake = (cmd, opts) => {
       if (!whalyOn()) return true;
-      if (!isMapView()) return true;                         // the wake word is a map feature
+      if (cmd) R32.fromVoice = Date.now();
+      if (!isMapView()) return false;                        // homepage: the Whaly chat window opens
       cmd = String(cmd || '').trim();
+      const silent = !!(opts && opts.silent);
       if (navActive() || !$('aiDock')) {
-        if (!cmd) { showBubble('🐋 Listening — go ahead.'); return 'listen'; }
+        if (!cmd) { showBubble('🐋 Listening — go ahead.'); if (!silent) whalySpeak('Yes?'); return 'listen'; }
+        const dlgN = g('dialogue', () => dialogue(cmd), null);
+        if (dlgN) { showBubble('🐋 ' + dlgN.text); whalySpeak(dlgN.speak != null ? dlgN.speak : dlgN.text); if (dlgN.listen) followUp(9000); return true; }
         if (!isGeneral(cmd)) { g('wake plan', () => { $('aiInput').value = cmd; prevAiRun(cmd); }); showBubble('🐋 ' + cmd); return true; }
         brainReply(cmd).then((res) => { showBubble('🐋 ' + res.text); whalySpeak(res.speak != null ? res.speak : res.text); });
         return true;
       }
+      dockDismissed = false;
       showDefaultDock(true);
-      if (!cmd) { $('aiInput').placeholder = 'Listening… go ahead'; whalySpeak('Yes?'); setTimeout(() => { const i = $('aiInput'); if (i) i.placeholder = 'Hey Whaly, Take me to Times Square'; }, 9000); return 'listen'; }
+      const dock = $('aiDock');
+      if (!cmd) {
+        dock.classList.add('r32-listening');
+        $('aiInput').placeholder = 'Listening… go ahead';
+        if (!silent) whalySpeak('Yes?');
+        clearTimeout(R32._lt);
+        R32._lt = setTimeout(() => { dock.classList.remove('r32-listening'); const i = $('aiInput'); if (i) i.placeholder = 'Hey Whaly, Take me to Times Square'; }, 10000);
+        return 'listen';
+      }
+      dock.classList.remove('r32-listening');
       $('aiInput').value = cmd;
       aiRun(cmd);
       return true;
@@ -29312,13 +29728,13 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     function teslaCheck3d() {
       const want = R32.want3d;
       const view = R28().view;
-      if (want === '3d' && view === '2d') {
+      if (want === '3d' && view === '2d' && (WL_NO_3D || !map3d)) {
         /* 3D was asked for but the engine could not start here (no WebGL, blocked
-           workers, or a lost GPU context): give a tilted 2D instead of nothing. */
-        setTilt(true);
-        g('3d btn', () => { const b = d.querySelector('#r28ViewCtl [data-v="3d"]'); if (b) b.classList.add('on', 'r32-lite'); const l = $('r28NavViewLbl'); if (l) l.textContent = '3D'; });
-        if (!R32.tiltTold) { R32.tiltTold = true; showBubble('This browser can’t run the full 3D engine, so the map is tilted in 3D-lite instead.'); }
-      } else if (view === '3d' || want === '2d') setTilt(false);
+           workers, or a lost GPU context). The flat map stays flat and fixed —
+           tilting it left white wedges at the top of the screen. */
+        setTilt(false);
+        if (!R32.tiltTold) { R32.tiltTold = true; showBubble('3D isn’t available in this browser right now, so the map stays in 2D.'); }
+      } else setTilt(false);
     }
     R32.teslaCheck3d = teslaCheck3d;
     function wireViewWatch() {
@@ -30000,6 +30416,501 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     addEventListener('pagehide', () => { if (LAB.on) Date.now = LAB.realNow; });
 
     /* ====================================================================
+       FOLLOW-UP FIXES
+       · 2D stays north-up and stays where you drag it
+       · night 2D navigation: lighter roads
+       · route details laid out like Google Maps
+       · "Hey Whaly" status pill + One-Prompt planner link
+    ==================================================================== */
+    const is2d = () => { const v = R28().view; return v !== '3d' && v !== 'photo'; };
+    /* 2D navigation: the road ahead points UP (heading-up), like Google Maps and
+       a Tesla. When you drag the map it keeps that direction and stays exactly
+       where you put it (no turning, no snapping back) until you tap Recenter. */
+    courseUpActive = function r32CourseUpActive() {
+      try { return navActive() && !northUp && d.body.classList.contains('r28-v2d'); } catch (e) { return false; }
+    };
+    courseUpApply = function r32CourseUpApply() {
+      const on = courseUpActive();
+      setCourseClass(on);
+      if (on && navFollow) {             // turn only while following the car
+        const target = -(headingDeg || 0);
+        const dd = ((target - wlRotShown + 540) % 360) - 180;
+        if (Math.abs(dd) < 0.2) wlRotShown = target; else wlRotShown += dd * 0.22;
+        const mapEl = $('map');
+        if (mapEl) { try { mapEl.style.setProperty('--wl-rot', wlRotShown.toFixed(1) + 'deg'); } catch (e) {} }
+      }
+      rotDrag(on);
+    };
+    /* Leaflet can't rotate itself, so while the map is turned we move it
+       ourselves: the finger's movement on screen is turned back into the map's
+       own frame, so the map slides exactly the way you drag it. */
+    const RD = { on: false, id: null, x: 0, y: 0, moved: false };
+    function rotDrag(on) {
+      if (on === RD.on) return;
+      RD.on = on;
+      g('drag mode', () => {
+        if (on) { map.dragging.disable(); map.options.scrollWheelZoom = 'center'; map.options.touchZoom = 'center'; }
+        else { map.dragging.enable(); map.options.scrollWheelZoom = true; map.options.touchZoom = true; }
+      });
+    }
+    (function wireRotDrag() {
+      const el2 = $('map');
+      if (!el2) return;
+      const pts = new Map();
+      el2.addEventListener('pointerdown', (e) => {
+        if (!RD.on || e.button > 0) return;
+        if (e.target.closest && e.target.closest('.leaflet-marker-icon, .leaflet-popup, .leaflet-control, button, a, input')) return;
+        pts.set(e.pointerId, true);
+        if (pts.size > 1) { RD.id = null; return; }       // two fingers = pinch, leave it to Leaflet
+        RD.id = e.pointerId; RD.x = e.clientX; RD.y = e.clientY; RD.moved = false;
+      });
+      addEventListener('pointermove', (e) => {
+        if (!RD.on || RD.id !== e.pointerId) return;
+        const dx = e.clientX - RD.x, dy = e.clientY - RD.y;
+        if (!RD.moved && Math.hypot(dx, dy) < 4) return;
+        if (!RD.moved) { RD.moved = true; if (navActive()) g('break', () => breakFollow()); }
+        RD.x = e.clientX; RD.y = e.clientY;
+        const th = (wlRotShown || 0) * Math.PI / 180, c = Math.cos(th), sn = Math.sin(th);
+        const mx = dx * c + dy * sn, my = -dx * sn + dy * c;
+        g('pan', () => map.panBy([-mx, -my], { animate: false }));
+      });
+      const up = (e) => { pts.delete(e.pointerId); if (RD.id === e.pointerId) RD.id = null; };
+      addEventListener('pointerup', up); addEventListener('pointercancel', up);
+    })();
+    const prevBreakFollow = breakFollow;
+    breakFollow = function r32BreakFollow() {
+      prevBreakFollow.apply(this, arguments);
+      if (!is2d()) return;
+      /* In 2D the map stays exactly where you moved it until you tap Recenter. */
+      clearTimeout(recenterTimer); recenterTimer = null;
+      const fab = $('recenterFab'); if (fab) { fab.classList.remove('counting'); fab.classList.add('waiting'); }
+      const l = $('recenterLabel'); if (l) l.textContent = 'Recenter';
+    };
+
+    /* Night 2D navigation: repaint the dark basemap's roads a few shades lighter. */
+    const ROAD_RE = /(highway|road|street|motorway|trunk|primary|secondary|tertiary|minor|service|link|bridge|tunnel|residential)/i;
+    const ROAD_SKIP = /(rail|ferry|boundary|water|aeroway|transit|label|name|shield|path|pier|area|polygon|pedestrian|footway|cycle|steps|track|oneway|arrow)/i;
+    const NR = { on: false, gl: null, orig: {} };
+    function roadColor(id) {
+      if (/casing|case|outline/i.test(id)) return '#1c232e';
+      if (/motorway/i.test(id)) return '#9aa6ba';
+      if (/trunk|primary|major/i.test(id)) return '#8793a8';
+      if (/secondary|tertiary/i.test(id)) return '#76839a';
+      return '#66738a';
+    }
+    function nightRoads() {
+      const want = navActive() && !lightMode && is2d() && !satelliteOn;
+      d.body.classList.toggle('r32-night2d', want);
+      const gl = g('gl', () => (tileLayer && tileLayer.getMaplibreMap ? tileLayer.getMaplibreMap() : null), null);
+      if (gl !== NR.gl) { NR.gl = gl; NR.orig = {}; NR.on = false; }
+      if (!gl || !gl.getStyle || !(gl.isStyleLoaded && gl.isStyleLoaded())) return;
+      if (want === NR.on) return;
+      NR.on = want;
+      g('night roads', () => (gl.getStyle().layers || []).forEach((l) => {
+        if (l.type !== 'line' || !ROAD_RE.test(l.id) || ROAD_SKIP.test(l.id)) return;
+        if (want) {
+          if (!(l.id in NR.orig)) NR.orig[l.id] = gl.getPaintProperty(l.id, 'line-color');
+          gl.setPaintProperty(l.id, 'line-color', roadColor(l.id));
+        } else if (l.id in NR.orig) gl.setPaintProperty(l.id, 'line-color', NR.orig[l.id]);
+      }));
+    }
+    R32.nightRoads = nightRoads;
+    R32.nightRoadsState = () => ({ on: NR.on, layers: Object.keys(NR.orig).length, gl: !!NR.gl });
+
+    /* Route details (Details button) in Google Maps' layout. */
+    showStepsSheet = function r32ShowStepsSheet() {
+      const r = allRoutes[activeRouteIndex];
+      if (!r) return;
+      const mult = trafficMultiplier || 1;
+      const from = originPlace ? String(originPlace.name || originPlace.label || 'Your location') : 'Your location';
+      const name = destPlace ? String(destPlace.name || destPlace.label || 'Destination').split(',')[0] : 'Destination';
+      const addr = destPlace ? String(destPlace.fullAddress || destPlace.address || destPlace.label || '') : '';
+      const cls = trafficLive ? (mult > 1.25 ? 'r32-heavy' : mult > 1.08 ? 'r32-slow' : 'r32-clear') : '';
+      const best = g('best', () => allRoutes.length > 1 && pickBestRouteIndex(allRoutes) === activeRouteIndex, false);
+      const tolls = g('tolls', () => !!(tollInfo && tollInfo[activeRouteIndex]), false);
+      $('stepsModalTitle').innerHTML = '<div class="r32-sd-from">from <b>' + esc(from.split(',')[0]) + '</b></div><div class="r32-sd-to" title="' + esc(addr) + '">' + esc(addr || name) + '</div>';
+      const steps = (r.steps || []).filter((s2) => { const t = s2.maneuver && s2.maneuver.type; return t !== 'arrive' && (s2.distance > 0 || t === 'depart'); });
+      $('stepsModalBody').innerHTML =
+        '<div class="r32-sd-head"><div class="r32-sd-dur ' + cls + '"><b>' + esc(fmtDuration(r.duration * mult)) + '</b> <span>(' + toMiles(r.distance).toFixed(1) + ' miles)</span></div>' +
+        '<div class="r32-sd-via">via ' + esc(String(routeVia(r) || '').replace(/^via\s+/i, '')) + '</div>' +
+        (best ? '<div class="r32-sd-note">Fastest route now' + (trafficLive ? ' due to traffic conditions' : '') + '</div>' : '') +
+        (!trafficLive ? '<div class="r32-sd-note">Live traffic isn’t loaded — time assumes normal traffic</div>' : '') +
+        (tolls ? '<div class="r32-sd-warn">⚠ This route has tolls.</div>' : '') + '</div>' +
+        '<div class="r32-sd-origin">' + esc(from.split(',')[0]) + '</div>' +
+        steps.map((st) => '<div class="r32-sd-step"><span class="r32-sd-ico">' + arrowFor(st.maneuver && st.maneuver.modifier, st.maneuver && st.maneuver.type) + '</span>' +
+          '<div class="r32-sd-main"><div class="r32-sd-txt">' + esc(stepSentence(st)) + '</div><div class="r32-sd-meta"><span>' + esc(fmtDuration((st.duration || 0) * mult)) + ' (' + esc(fmtDistance(st.distance || 0)) + ')</span></div></div></div>').join('') +
+        '<div class="r32-sd-dest"><b>' + esc(name) + '</b>' + (addr && addr !== name ? '<span>' + esc(addr) + '</span>' : '') + '</div>';
+      $('stepsModal').classList.add('show');
+    };
+
+    /* "Hey Whaly" status, right in the Whaly box. */
+    function wakePill() {
+      const host = d.querySelector('#aiDock .r32-ai-hist');
+      if (!host) return;
+      let p = $('r32Wake');
+      if (!p) {
+        p = el('button', { id: 'r32Wake', type: 'button', class: 'r32-wake' });
+        p.addEventListener('click', () => {
+          if (p.dataset.why) showBubble('🎙 ' + p.dataset.why);
+          const W = window.WLWhaly; if (W && W.startListening) W.startListening();
+          if (window.WLVoice && window.WLVoice.engine() === 'whisper') window.WLVoice.preload();
+          setTimeout(wakePill, 800);
+        });
+        host.appendChild(p);
+      }
+      const W = window.WLWhaly, st = W && W.state ? W.state() : null;
+      let cls = 'off', txt = '🎙 Turn on “Hey Whaly”', tip = 'Tap to let Whaly listen for “Hey Whaly”';
+      if (!st || !st.sr) { cls = 'na'; txt = 'Voice: type or tap 🎙'; tip = 'This browser can’t listen for a wake word — type, or tap the microphone'; }
+      else if (!st.enabled) { cls = 'off'; txt = 'Whaly is off'; tip = 'Switch Whaly on in the bar at the bottom'; }
+      else if (st.blocked) { cls = 'off'; txt = '🎙 Allow the mic'; tip = 'The microphone is blocked for this site — tap, then choose Allow'; }
+      else if (st.onAir) { cls = 'on'; txt = '“Hey Whaly” is listening'; tip = 'Say “Hey Whaly” then what you want'; }
+      const VV = window.WLVoice;
+      if (VV) {
+        const why = VV.diagnose ? VV.diagnose() : '';
+        if (why && cls !== 'on') { cls = 'off'; txt = VV.modelState === 'loading' ? 'Getting voice ready…' : '🎙 Mic help'; tip = why; }
+        else if (cls === 'on' && VV.engine && VV.engine() === 'whisper') { txt = VV.modelState === 'loading' ? 'Voice getting ready (one-time)…' : '“Hey Whaly” is listening (on-device)'; }
+      }
+      p.className = 'r32-wake ' + cls; p.textContent = txt; p.title = tip;
+      p.dataset.why = (VV && VV.diagnose && VV.diagnose()) || '';
+    }
+
+    /* The One-Prompt AI Planner link (no longer "coming soon") opens the map with the box ready. */
+    d.addEventListener('click', (e) => {
+      const a = e.target.closest && e.target.closest('[data-r32ai]');
+      if (!a) return;
+      setTimeout(() => { dockDismissed = false; showDefaultDock(true); const i = $('aiInput'); if (i) { i.focus(); } }, 450);
+    }, true);
+
+    /* ====================================================================
+       ROUND 32b
+       #3  open zoomed in on you, never the world
+       #6  logo → homepage; "Sign in" (not "Sign out") when signed out
+       #7  POIs on screen within ~2 s
+       #5  traffic key check + simulated traffic when no live feed answers
+       #9  Whaly as a conversation: never mind / instead / close / clear
+       #10 Clear trip clears everything, Whaly box included
+    ==================================================================== */
+
+    /* ---- #10 · one "clear everything" ---- */
+    function clearEverything(opts) {
+      opts = opts || {};
+      g('stop speech', () => { if (window.speechSynthesis) speechSynthesis.cancel(); });
+      if (LAB.on) g('lab', () => labStop('cleared'));
+      if (navActive()) g('exit nav', () => exitNavMode());
+      if (!opts.fromButton) g('clear', () => $('clearBtn').click());
+      g('ai', () => { aiReset(); const i = $('aiInput'); if (i) { i.value = ''; i.placeholder = 'Hey Whaly, Take me to Times Square'; } });
+      g('dock', () => { const dk = $('aiDock'); if (dk) dk.classList.remove('r32-listening'); const hb = $('r32AiHistBox'); if (hb) hb.hidden = true; });
+      ['r32WxCard', 'r32Zone'].forEach((id) => { const x = $(id); if (x) x.classList.remove('show'); });
+      g('whaly', () => { const W = window.WLWhaly; if (W) { if (W.clearChat) W.clearChat(); if (opts.closeWhaly && W.close) W.close(); } });
+      CONVO.awaiting = null; CONVO.lastDest = null;
+      setTimeout(() => showDefaultDock(true), 250);
+    }
+    R32.clearEverything = clearEverything;
+    function quietClear() { R32._quiet = true; try { $('clearBtn').click(); } finally { R32._quiet = false; } }
+    function wireClear() {
+      const b = $('clearBtn');
+      if (!b || b.dataset.r32) return;
+      b.dataset.r32 = '1';
+      if (b.textContent.trim() !== 'Clear trip') b.textContent = 'Clear trip';
+      b.addEventListener('click', () => { if (!R32._quiet) clearEverything({ fromButton: true }); });
+    }
+
+    /* ---- #6 · logo → homepage, and the right Sign in / Sign out label ---- */
+    function wireBrand() {
+      const b = $('brand');
+      if (b && !b.dataset.r32) {
+        b.dataset.r32 = '1';
+        b.setAttribute('role', 'link'); b.setAttribute('tabindex', '0'); b.title = 'WayLynQ home';
+        const goHome = () => { if (navActive()) return showBubble('End the drive first, then tap the logo for the homepage.'); if (window.WLGo) window.WLGo('landing'); };
+        b.addEventListener('click', goHome);
+        b.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goHome(); } });
+      }
+      /* the same logo at the top-left of the directions panel (the map's own logo hides behind it) */
+      const head = d.querySelector('#tripPanel .tp-head');
+      if (head && !$('r32TpHome')) {
+        const mk = d.querySelector('#brand .mark');
+        const hb = el('button', { id: 'r32TpHome', type: 'button', class: 'r32-tphome', title: 'WayLynQ home', 'aria-label': 'WayLynQ home' },
+          (mk ? mk.outerHTML : '') + '<span>Way<b>Lyn</b><i>Q</i></span>');
+        hb.addEventListener('click', () => { if (navActive()) return showBubble('End the drive first, then tap the logo for the homepage.'); if (window.WLGo) window.WLGo('landing'); });
+        head.insertBefore(hb, head.firstChild);
+      }
+      const out = $('wlMenuOut');
+      if (out) {
+        const signedIn = g('auth', () => !!(window.WLAuth && window.WLAuth.current && window.WLAuth.current()), false);
+        const want = signedIn ? 'Sign out' : 'Sign in';
+        if (out.dataset.r32 !== want) { out.dataset.r32 = want; out.innerHTML = '<span>' + (signedIn ? '&#10162;' : '&#128100;') + '</span>' + want; }
+      }
+    }
+
+    /* ---- #3 · start zoomed in on the driver ---- */
+    let startViewDone = false;
+    function rememberPos() {
+      const p = livePosition || lastNavPos;
+      if (p && p.lat != null) LS.set('lastPos', { lat: +p.lat, lng: +p.lng, t: Date.now() });
+    }
+    /* Put both the flat and the 3D map on a spot; the 3D map's first load
+       used to push its default world camera back into the flat map, so the
+       spot is re-applied a few times while the maps finish loading. */
+    let startTarget = null;
+    function landOn(p, z) {
+      startTarget = { lat: +p.lat, lng: +p.lng, z: z, until: Date.now() + 6000 };
+      applyTarget();
+      [400, 1200, 2500, 4500].forEach((ms) => setTimeout(applyTarget, ms));
+    }
+    function applyTarget() {
+      const tgt = startTarget;
+      if (!tgt || Date.now() > tgt.until || allRoutes.length || navActive()) return;
+      g('2d view', () => { if (map.getZoom() < tgt.z - 3 || haversine(map.getCenter(), tgt) > 30000) map.setView([tgt.lat, tgt.lng], tgt.z, { animate: false }); });
+      g('3d view', () => { if (map3d) { const c3 = map3d.getCenter(); if (map3d.getZoom() < tgt.z - 4 || haversine({ lat: c3.lat, lng: c3.lng }, tgt) > 30000) map3d.jumpTo({ center: [tgt.lng, tgt.lat], zoom: Math.max(0, tgt.z - 1) }); } });
+    }
+    async function startView() {
+      if (startViewDone || !isMapView()) return;
+      if (allRoutes.length || navActive()) { startViewDone = true; return; }
+      const z = g('z', () => map.getZoom(), 2);
+      if (z >= 9) { startViewDone = true; return; }
+      startViewDone = true;
+      if (livePosition) { landOn(livePosition, 15); return; }
+      /* Use where you were last time, or your saved Home, until GPS answers.
+         liveCentered stays false, so the first real fix still re-centres. */
+      const lp = LS.get('lastPos', null), home = Store.get('home', null);
+      const p = lp || (home && home.lat != null ? home : null);
+      if (p) { landOn(p, lp ? 15 : 14); return; }
+      try {
+        const j = await fetchJson('https://ipapi.co/json/', null, 2500).catch(() => fetchJson('https://get.geojs.io/v1/ip/geo.json', null, 2500));
+        const la = +(j.latitude), lo = +(j.longitude);
+        if (isFinite(la) && isFinite(lo) && !livePosition && g('z2', () => map.getZoom(), 2) < 9) landOn({ lat: la, lng: lo }, 12);
+      } catch (e) { /* GPS will still land it */ }
+    }
+    /* when the first GPS fix lands, it wins over the guess */
+    const prevStartGps = window.__r32x;
+    void prevStartGps;
+    R32.startView = startView;
+    R32.mapView = () => g('mv', () => { const c = map.getCenter(); const o = { z: +map.getZoom().toFixed(1), lat: +c.lat.toFixed(3), lng: +c.lng.toFixed(3) }; if (map3d) { const c3 = map3d.getCenter(); o.z3 = +map3d.getZoom().toFixed(1); o.lat3 = +c3.lat.toFixed(3); } return o; }, null);
+
+    /* ---- #7 · POIs within ~2 s ----
+       1) anything found here in the last 6 h shows instantly;
+       2) the full search gets 1.8 s; if it hasn't answered, a fast place
+          search (Photon) fills the map and the full answer replaces it later. */
+    const PHOTON_CAT = { food: ['restaurant', 'amenity:restaurant'], fastfood: ['fast food', 'amenity:fast_food'], gas: ['gas station', 'amenity:fuel'],
+      ev: ['charging station', 'amenity:charging_station'], hospital: ['hospital', 'amenity:hospital'], services: ['restroom', 'amenity:toilets'],
+      parking: ['parking', 'amenity:parking'], safety: ['speed camera', 'highway:speed_camera'] };
+    function poiAnchor32() {
+      return livePosition || lastNavPos || (allRoutes.length ? { lat: allRoutes[activeRouteIndex].coords[0][0], lng: allRoutes[activeRouteIndex].coords[0][1] } : null) ||
+        g('c', () => (map.getZoom() >= 6 ? map.getCenter() : null), null);
+    }
+    function poiDecorate(items, at) {
+      return items.map((it) => Object.assign({}, it, { metersFromMe: at ? haversine(at, it) : it.metersFromMe,
+        mileAlong: it.mileAlong != null ? it.mileAlong : (allRoutes.length ? g('along', () => distanceAlongRoute(it.lat, it.lng), null) : null) }))
+        .sort((a, b) => a.metersFromMe - b.metersFromMe);
+    }
+    async function photonPoi(key, at) {
+      const c = PHOTON_CAT[key];
+      if (!c || !at) return [];
+      const j = await fetchJson('https://photon.komoot.io/api/?q=' + encodeURIComponent(c[0]) + '&lat=' + (+at.lat).toFixed(4) + '&lon=' + (+at.lng).toFixed(4) +
+        '&osm_tag=' + encodeURIComponent(c[1]) + '&limit=40&lang=en', null, 1700);
+      const kv = c[1].split(':');
+      const maxM = Math.min(Math.round((poiRadiusMi || 10) * 1609.34), 40000);
+      const out = (j.features || []).map((f) => {
+        const pr = f.properties || {}, co = f.geometry && f.geometry.coordinates;
+        if (!co) return null;
+        const tags = { name: pr.name || '' }; tags[kv[0]] = kv[1];
+        if (pr.street) tags['addr:street'] = pr.street; if (pr.housenumber) tags['addr:housenumber'] = pr.housenumber; if (pr.city) tags['addr:city'] = pr.city;
+        return { id: (pr.osm_type || 'n').charAt(0).toLowerCase() + (pr.osm_id || Math.random()), lat: co[1], lng: co[0], tags: tags, src: 'photon' };
+      }).filter((x) => x && haversine(at, x) <= maxM);
+      return poiDecorate(out, at);
+    }
+    function poiSave(key, items, at) {
+      if (!items || !items.length || !at) return;
+      LS.set('poi:' + key, { at: Date.now(), lat: at.lat, lng: at.lng, r: poiRadiusMi, items: items.slice(0, 80).map((x) => ({ id: x.id, lat: x.lat, lng: x.lng, tags: x.tags })) });
+    }
+    function poiCached(key, at) {
+      const c = LS.get('poi:' + key, null);
+      if (!c || !at || Date.now() - c.at > 6 * 3600000 || c.r !== poiRadiusMi) return null;
+      if (haversine(at, c) > 1500) return null;
+      return poiDecorate(c.items, at);
+    }
+    function poiReplace(key, items) {
+      if (!items || !items.length || !poiState[key] || poiActiveKey !== key) return;
+      poiState[key] = { items: items }; poiWarm[key] = { at: Date.now(), items: items };
+      g('draw', () => drawPoi(key, items));
+      g('panel', () => { if (!$('poiPanel').classList.contains('hidden')) renderPoiPanel(key, items); });
+    }
+    const prevSearchPoi = searchPoi;
+    R32.poiDbg = [];
+    searchPoi = async function r32SearchPoi(key) {
+      const at = poiAnchor32();
+      const T0 = Date.now(); const dbg = (m) => { R32.poiDbg.push([key, m, Date.now() - T0]); if (R32.poiDbg.length > 40) R32.poiDbg.shift(); };
+      dbg('start ' + (at ? 'at' : 'no-anchor'));
+      const full = Promise.resolve().then(() => prevSearchPoi(key));
+      full.then((r) => poiSave(key, r, at)).catch(() => {});
+      const cached = navActive() ? null : poiCached(key, at);
+      if (cached && cached.length) { full.then((r) => poiReplace(key, r)).catch(() => {}); return cached; }
+      const fastP = photonPoi(key, at).catch(() => []);            // the quick search runs alongside from the start
+      const quick = await Promise.race([full.then((r) => ({ r: r }), () => ({ r: null })), sleep(1200).then(() => null)]);
+      if (quick && quick.r && quick.r.length) { dbg('full fast'); return quick.r; }
+      const fast = await Promise.race([fastP, sleep(650).then(() => [])]);
+      dbg('photon ' + fast.length);
+      if (fast.length) { full.then((r) => poiReplace(key, r)).catch(() => {}); return fast; }
+      return full;
+    };
+    function prewarmPoi() {
+      /* fill the cache for the two most-used categories once you're located */
+      const at = poiAnchor32();
+      if (!at || navActive()) return;
+      ['food', 'gas'].forEach((k, i) => { if (!poiCached(k, at)) setTimeout(() => prevSearchPoi(k).then((r) => poiSave(k, r, at)).catch(() => {}), 2500 + i * 2500); });
+    }
+
+    /* ---- #5 · is the traffic key working? and simulated traffic otherwise ---- */
+    const TK = { status: 'unknown', at: 0 };
+    async function checkTrafficKey() {
+      if (!TRAFFIC_KEY) { TK.status = 'off'; return TK; }
+      const p = herePos() || { lat: 40.758, lng: -73.9855 };
+      try {
+        const r = await fetch(TOMTOM_FLOW + '?key=' + encodeURIComponent(TRAFFIC_KEY) + '&point=' + (+p.lat).toFixed(5) + ',' + (+p.lng).toFixed(5) + '&unit=MPH');
+        TK.status = r.ok ? 'live' : (r.status === 403 || r.status === 401) ? 'refused' : r.status === 429 ? 'limit' : 'error ' + r.status;
+      } catch (e) { TK.status = 'offline'; }
+      TK.at = Date.now();
+      if (TK.status !== 'live') R32.ttErr = R32.ttErr || ('TomTom: ' + TK.status);
+      return TK;
+    }
+    R32.checkTrafficKey = checkTrafficKey;
+    R32.trafficKeyStatus = () => Object.assign({}, TK);
+    /* Typical traffic for this time of day, so the map and Time left still
+       reflect rush hour when no live feed answers. Clearly labelled
+       "simulated" everywhere it shows. */
+    function rushLevel(dt) {
+      const h = dt.getHours() + dt.getMinutes() / 60, wk = dt.getDay() === 0 || dt.getDay() === 6;
+      const gss = (x, m, s2) => Math.exp(-((x - m) * (x - m)) / (2 * s2 * s2));
+      if (wk) return 0.12 + 0.42 * gss(h, 13.5, 2.6);
+      return 0.08 + 0.95 * gss(h, 8.1, 1.05) + 1.05 * gss(h, 17.4, 1.35) + 0.28 * gss(h, 12.5, 1.6) - (h < 5 || h > 22 ? 0.06 : 0);
+    }
+    function simulateFlow(coords, from, to, speedAt) {
+      const cum = cumulative(coords), total = cum[cum.length - 1];
+      from = clamp(from || 0, 0, total); to = clamp(to == null ? total : to, from, total);
+      const now = new Date(), rush = rushLevel(now), minute = Math.floor(Date.now() / 60000);
+      const out = [];
+      for (let a = from + 500; a < to; a += 1000) {
+        const v = speedAt ? speedAt(a) : 15;                   // planned m/s
+        const cls = v > 24 ? 1 : v > 15 ? 0.8 : 0.45;          // highway / arterial / local
+        const seg = Math.floor(a / 1000);
+        const noise = 0.5 + 0.5 * Math.sin(seg * 12.9898 + minute * 0.21) * Math.cos(seg * 4.1414 + minute * 0.07);
+        const c = clamp(rush * cls * (0.55 + 0.9 * noise), 0, 1);
+        out.push({ at: a, ratio: clamp(1 - 0.8 * c, 0.18, 1), speed: null, free: null, src: 'sim' });
+      }
+      return out;
+    }
+    function routeSpeedFn(route) {
+      if (navActive()) return (a) => { const t = plannedDurationAt(Math.min(navTotalDist, a + 400)) - plannedDurationAt(Math.max(0, a - 400)); return t > 0 ? 800 / t : 15; };
+      const st = (route && route.steps) || [];
+      const cum = []; let acc = 0; st.forEach((x) => { cum.push([acc, acc + (x.distance || 0), x.duration > 0 ? x.distance / x.duration : 15]); acc += x.distance || 0; });
+      return (a) => { const f = cum.find((c2) => a >= c2[0] && a < c2[1]); return f ? f[2] : 15; };
+    }
+    function applySimulated() {
+      if (!TRAFFIC_KEY) return false;
+      if (navActive() && navCoords && navCoords.length > 1) {
+        liveFlow = simulateFlow(navCoords, 0, navTotalDist, routeSpeedFn(null));
+      } else {
+        const route = allRoutes[activeRouteIndex];
+        if (!route) return false;
+        liveFlow = simulateFlow(route.coords, 0, null, routeSpeedFn(route));
+      }
+      liveFlowAt = Date.now(); trafficLive = true; R32.src = 'Simulated';
+      g('paint sim', () => renderRoutes(true, liveFlow));
+      if (navActive()) { g('ahead', () => updateTrafficAhead(navDistAlong)); g('stat', () => updateTrafficStat()); }
+      syncTrafficButton(); syncTrafficLegend();
+      return true;
+    }
+    R32.applySimulated = applySimulated;
+    function liveFeedDown() {
+      return !!R32.ttErr && (r32G.dead || !!r32G.err || !gKey()) && !(liveFlow && liveFlow.some((f) => f.src === 'google' || (f.src !== 'sim' && f.src !== 'google')) && Date.now() - (R32.trafficAt || 0) < 300000);
+    }
+    function simTick() {
+      if (!TRAFFIC_KEY || !allRoutes.length) return;
+      if (!liveFeedDown()) return;
+      if (R32.src === 'Simulated' && Date.now() - liveFlowAt < 60000) return;
+      applySimulated();
+    }
+
+    /* ---- #9 · Whaly as a real conversation ---- */
+    const CONVO = { awaiting: null, lastDest: null, at: 0, seq: 0, cancelSeq: 0 };
+    R32.convo = CONVO;
+    function followUp(ms) { g('follow', () => { const W = window.WLWhaly; if (W && W.listenFollowUp) W.listenFollowUp(ms || 9000); }); }
+    async function planTo(place) {
+      CONVO.lastDest = place; CONVO.awaiting = null;
+      for (let k = 0; k < 60 && aiBusy; k++) await sleep(250);       // let a plan already under way finish first
+      if (navActive()) g('exit', () => exitNavMode());
+      if (allRoutes.length) g('clear', () => quietClear());
+      const i = $('aiInput'); if (i) i.value = 'Take me to ' + place;
+      const seq = ++CONVO.seq;
+      const out = await prevAiRun('Take me to ' + place);
+      if (seq > CONVO.cancelSeq) g('after plan', () => afterPlanned(place));
+      return out;
+    }
+    /* Returns {text, ...} when the sentence was conversation-control, else null. */
+    function dialogue(raw) {
+      const t = norm32(raw);
+      if (!t) return null;
+      /* "Whaly close" / "close Whaly" / "goodbye" → stop and clear everything */
+      if (/^(whaly\s+)?(close|stop|quit|exit|shut ?down|dismiss|go away|goodbye|good bye|bye|that'?s all|we'?re done|all done)(\s+whaly)?$/.test(t) || /\b(close|stop|quit) whaly\b|\bwhaly (close|stop|quit)\b/.test(t)) {
+        CONVO.cancelSeq = CONVO.seq;
+        setTimeout(() => clearEverything({ closeWhaly: true }), 900);
+        return { text: 'Okay — stopping and clearing everything.', speak: 'Okay, all cleared.' };
+      }
+      /* "clear" / "clear trip" / "start over" */
+      if (/^(clear|clear (the )?(trip|map|route|everything|it all)|reset|start over|start again)$/.test(t)) {
+        CONVO.cancelSeq = CONVO.seq;
+        setTimeout(() => clearEverything({}), 700);
+        return { text: 'Trip cleared. Where to next?', speak: 'Trip cleared. Where to next?', listen: true };
+      }
+      /* "never mind", "cancel", "forget it", "actually …", "… instead" */
+      const cancelRe = /\b(never ?mind|nevermind|cancel( that| it| this| the (trip|route|drive))?|forget (it|that|about it)|scratch that|changed my mind|change of plans?|not there|don'?t go there)\b/;
+      const insteadRe = /^(no[, ]+|actually[, ]+|wait[, ]+|instead[, ]+|make (it|that) |change (it|that|the destination) to |switch to )|\binstead\b|\bsomewhere else\b|\banother (place|location)\b|\bdifferent (place|location|destination)\b/;
+      if (cancelRe.test(t) || (insteadRe.test(t) && (allRoutes.length || CONVO.lastDest))) {
+        let rest = t.replace(cancelRe, ' ').replace(/^(no|actually|wait|instead|ok|okay|so|um|well)\b[, ]*/g, ' ').replace(/\s+/g, ' ').trim();
+        let m = rest.match(/(?:i (?:want|wanna|would like|'?d like) to go to|i want to go|take me to|take me|go to|let'?s go to|head to|drive to|navigate to|route to|make it|make that|change (?:it|that|the destination) to|switch to|how about|what about)\s+(.+)$/);
+        let dest = m ? m[1] : (/^(to |for )?[a-z0-9]/.test(rest) && !/\b(somewhere|another|different|place|location|else|the trip|it|that|this)\b/.test(rest) ? rest.replace(/^(to|for)\s+/, '') : '');
+        dest = dest.replace(/\b(instead|please|then|now)\b/g, '').replace(/\s+/g, ' ').trim();
+        const had = allRoutes.length || navActive() || aiBusy;
+        CONVO.cancelSeq = CONVO.seq;                         // a plan still being worked out is dropped when it lands
+        if (allRoutes.length || navActive()) g('clear for new', () => { if (navActive()) exitNavMode(); quietClear(); });
+        if (dest && !/^(somewhere|anywhere|another|a different)/.test(dest)) {
+          setTimeout(() => planTo(dest), 300);
+          return { text: 'No problem — changing course to ' + dest + '.', speak: 'Okay, going to ' + dest + ' instead.' };
+        }
+        CONVO.awaiting = 'destination'; CONVO.at = Date.now();
+        return { text: had ? 'Okay, I cancelled that trip. Where would you like to go instead?' : 'Okay. Where would you like to go?', speak: 'Okay. Where would you like to go instead?', listen: true };
+      }
+      /* answering "where to?" */
+      if (CONVO.awaiting === 'destination' && Date.now() - CONVO.at < 60000) {
+        CONVO.awaiting = null;
+        if (/^(nowhere|no|nothing|none|never ?mind)$/.test(t)) return { text: 'Okay — I’m here when you need me.' };
+        const dest = t.replace(/^(to |let'?s go to |take me to |go to |i want to go to |how about |what about )/, '').replace(/\binstead\b/, '').trim();
+        setTimeout(() => planTo(dest), 200);
+        return { text: 'Got it — ' + dest + '.', speak: 'Got it. ' + dest + '.' };
+      }
+      /* answering "ready to go?" */
+      if (CONVO.awaiting === 'start' && Date.now() - CONVO.at < 60000) {
+        if (/^(yes|yeah|yep|sure|ok|okay|go|let'?s go|start|start (it|the drive|navigation)|do it|drive)$/.test(t)) { CONVO.awaiting = null; g('start', () => { hideAiDock(); enterNavMode(); }); return { text: 'Starting the drive. Drive safe!' }; }
+        if (/^(no|nope|not yet|later|wait)$/.test(t)) { CONVO.awaiting = null; return { text: 'Okay, I’ll wait. Say “start” when you’re ready.' }; }
+      }
+      /* "what's the weather there" / "how long to get there" use the destination */
+      return null;
+    }
+    R32.dialogue = dialogue;
+
+    /* After a spoken trip is planned, offer to start and keep listening for the answer. */
+    const prevApplyHook = window.__r32NoHook;
+    void prevApplyHook;
+    function afterPlanned(text) {
+      if (!allRoutes.length || navActive()) return;
+      const r = allRoutes[activeRouteIndex];
+      const nm = destPlace ? String(destPlace.name || destPlace.label).split(',')[0] : 'there';
+      CONVO.lastDest = nm; CONVO.awaiting = 'start'; CONVO.at = Date.now();
+      const line = nm + ' is ' + fmtDuration(r.duration * (trafficMultiplier || 1)) + ' away, ' + toMiles(r.distance).toFixed(0) + ' miles. Shall we go?';
+      if (R32.fromVoice && Date.now() - R32.fromVoice < 30000) { whalySpeak(line); followUp(9000); }
+    }
+
+    /* ====================================================================
        BOOT
     ==================================================================== */
     function tick() {
@@ -30010,6 +30921,13 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       g('traffic btn', wireTrafficButton);
       g('view watch', wireViewWatch);
       if (navActive()) { g('end btn', endButton); }
+      g('clear btn', wireClear);
+      g('brand', wireBrand);
+      g('remember pos', rememberPos);
+      if (!startViewDone) g('start view', () => startView());
+      if (livePosition && !R32.gpsLanded && isMapView()) { R32.gpsLanded = true; if (!allRoutes.length && !navActive()) landOn(livePosition, 15); }
+      g('night roads', nightRoads);
+      g('wake pill', wakePill);
     }
     function boot() {
       tick();
@@ -30017,6 +30935,10 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       setInterval(() => { if (navActive()) { g('ahead', () => aheadTraffic(false)); g('lanes', () => laneTick()); } }, 15000);
       setInterval(() => { if (!navActive() && allRoutes.length && TRAFFIC_KEY && Date.now() - liveFlowAt > 120000) g('route traffic', () => refreshTraffic(false)); }, 30000);
       setTimeout(() => { syncWhalyToggle(); showDefaultDock(false); }, 600);
+      g('start view', () => startView());
+      setTimeout(() => g('prewarm poi', prewarmPoi), 4000);
+      setTimeout(() => g('traffic key', () => checkTrafficKey().then(() => { syncTrafficButton(); syncTrafficLegend(); })), 3000);
+      setInterval(() => g('sim traffic', simTick), 15000);
       addEventListener('hashchange', () => setTimeout(() => showDefaultDock(false), 300));
       R32.want3d = (R28().view === '2d') ? '2d' : '3d';
       setTimeout(teslaCheck3d, 2500);
@@ -30294,7 +31216,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
 
   /* ---------------- header ---------------- */
   var VIEWS = [['maps','Click Map'], ['planner','Trip Planner'], ['nearby','Nearby'], ['landing','Features'],
-               ['ai','One-Prompt AI Planner','soon']];
+               ['ai','One-Prompt AI Planner']];
   var AUTH_HTML = null;
   var MARK_BIG = '<span class="logo-mark"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg></span>';
   var MARK = '<span class="logo-mark"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></svg></span>';
@@ -30304,6 +31226,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     if (!el) return;
     el.innerHTML = '<div class="top-in">' +
       '<span class="logo" data-go="maps">' + MARK + '<b>Way<i>Lyn</i><i class="eco-q">Q</i></b></span>' +
+      '<span class="r32-point" aria-hidden="true"><svg viewBox="0 0 48 24" width="44" height="22"><path d="M2 12h38M30 4l10 8-10 8" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>' +
       '<nav class="top-nav" id="wlNav">' + VIEWS.map(function (v) {
         /* No data-go, so the global click router cannot navigate to a page
            that does not exist yet. It is a label, not a destination. */
@@ -30311,6 +31234,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
           return '<button type="button" class="soon" disabled aria-disabled="true" ' +
             'title="One-Prompt AI Planner \u2014 coming soon">' + v[1] + '<em>Coming soon</em></button>';
         }
+        if (v[0] === 'ai') return '<button type="button" data-go="maps" data-r32ai="1" class="r32-ai-nav" title="Plan a whole trip in one sentence">' + v[1] + '</button>';
         return '<button type="button" data-go="' + v[0] + '"' + (v[0] === active ? ' class="on"' : '') + '>' + v[1] + '</button>';
       }).join('') + '</nav>' +
       '<div class="top-act">' + (u
@@ -30464,6 +31388,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
 
     document.body.classList.toggle('wl-public-guest', !user);
 
+    try { if (view === 'landing') sessionStorage.setItem('wl32:home', '1'); else sessionStorage.removeItem('wl32:home'); } catch (e) {}
     if (view === 'landing') {
       paintLandingFor(user);
       /* Keep the public front page clean: https://www.waylynq.com/
@@ -31705,7 +32630,12 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     /* Guests land on the HOMEPAGE first. Map / Trip Planner / Nearby are still
        reachable without signing in — by clicking into them (deep links work). */
     if (!signedIn && (h === 'maps' || h === 'nearby' || h === 'planner')) return go(h);
-    if (!signedIn) return go('landing');
+    /* Round 32b: opening WayLynQ lands on the map with the One-Prompt planner
+       ready. The homepage is one tap away on the logo, and a refresh while
+       you're on the homepage keeps you there. */
+    var wantHome = false; try { wantHome = sessionStorage.getItem('wl32:home') === '1'; } catch (e) {}
+    if (!signedIn && (h === 'landing' || (!h && wantHome))) return go('landing');
+    if (!signedIn) return go('maps');
     go(IDS[h] ? h : 'maps');
   }
 
@@ -36635,12 +37565,46 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
 
   /* ---------------- voice in (wake word) ---------------- */
   var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-  /* Round 32 (#26): ONLY the phrase "Hey Whaly" wakes it (plus the ways speech engines
-     commonly spell it). A bare "whale", "Wally" or "WayLyn" in conversation no longer does. */
-  var WAKE=/\b(?:hey|hay|hei|heh)[\s,.!-]+(?:whaly|whaley|whalie|whaly's|wailey|waley|wally|whale-?y|whale ee|way lee|waylee)\b/i;
+  /* Round 32 (#26): the phrase "Hey Whaly" wakes it. Speech engines spell "Whaly"
+     many ways (Wally, Whaley, Wiley, Haley, Bailey, Waylee, "whale e", "way lee"), so the
+     word after "hey" is matched by sound, not spelling. A bare "whale" or "Wally" in
+     conversation, without "hey" in front of it, does nothing. */
+  var WAKE=/\bhey\s+whaly\b/i;   // kept for the code below; matching is done by wakeMatch()
+  var WHALY_SET={whaly:1,whaley:1,whalie:1,whaly_s:1,wally:1,whalley:1,waley:1,wailey:1,wailee:1,waylee:1,wayley:1,wiley:1,wily:1,whiley:1,haley:1,hailey:1,halie:1,bailey:1,baylee:1,valley:1,vally:1,wheely:1,whealy:1,willy:1,wali:1,wally_s:1,ollie:1,holly:1,hollie:1,whale:1,whales:1,wale:1};
+  function isWhalyWord(w){
+    w=String(w||'').toLowerCase().replace(/[^a-z]/g,''); if(!w) return false;
+    if(WHALY_SET[w]) return true;
+    var k=w.replace(/^wh/,'w').replace(/h/g,'').replace(/(.)\1+/g,'$1');
+    return /^[wvb]?[aeiouy]{1,2}l[aeiy]{1,2}e?s?$/.test(k) && k.length<=7;
+  }
+  function wakeMatch(text){
+    var s=String(text||'');
+    var re=/\b(hey|hay|hei|heh|hi|hiya|ay|okay|ok)\b[\s,.!-]+([a-z']+)(?:[\s-]+([a-z']+))?/ig, m;
+    while((m=re.exec(s))){
+      var w1=m[2], w2=m[3]||'';
+      if(w2 && w2.length<=3 && w1.length<=5 && isWhalyWord(w1+w2)) return { index:m.index, end:m.index+m[0].length };   // "whale e", "way lee"
+      if(isWhalyWord(w1)){ var st1=m.index+m[0].indexOf(w1, m[1].length); return { index:m.index, end:st1+w1.length }; }
+      re.lastIndex=m.index+m[1].length;
+    }
+    var b=/^\s*(whaly|whaley)\b[\s,.!-]*/i.exec(s);
+    if(b) return { index:0, end:b[0].length };
+    /* "Whaly close", "Wally stop", "Whaley clear" — a short command straight after the name */
+    var c=/^\s*([a-z']+)[\s,]+(?=(close|stop|quit|cancel|clear|exit|never ?mind)\b)/i.exec(s);
+    if(c && isWhalyWord(c[1])) return { index:0, end:c[0].length };
+    return null;
+  }
+  /* Words the app itself just spoke (Whaly or turn-by-turn) must not be heard back as commands. */
+  var spokenLog=[];
+  (function(){ try{ var ss=window.speechSynthesis; if(!ss||ss.__wlLog) return; var o=ss.speak.bind(ss); ss.speak=function(u){ try{ spokenLog.push({t:Date.now(),w:String(u&&u.text||'').toLowerCase().replace(/[^a-z0-9 ]/g,' ').split(/\s+/).filter(Boolean)}); if(spokenLog.length>12) spokenLog.shift(); }catch(e){} return o(u); }; ss.__wlLog=true; }catch(e){} })();
+  function isEcho(text){
+    var w=String(text||'').toLowerCase().replace(/[^a-z0-9 ]/g,' ').split(/\s+/).filter(Boolean); if(w.length<2) return false;
+    var now=Date.now();
+    return spokenLog.some(function(x){ if(now-x.t>20000) return false; var hit=w.filter(function(a){ return x.w.indexOf(a)>=0; }).length; return hit/w.length>=0.7; });
+  }
+  var lastErr='';
   function enabledW(){ try{ return localStorage.getItem('waylynq:whaly:enabled')!=='false'; }catch(e){ return true; } }
   function onMapW(){ return !document.body.classList.contains('shell-open'); }
-  var voiceRec=null, voiceOnAir=false, wantVoice=false, directUntil=0, voicePaused=false;
+  var voiceRec=null, voiceOnAir=false, wantVoice=false, directUntil=0, voicePaused=false, armedIdx=-1;
   var mRec=null, mStream=null, mChunks=[], mTimer=null, listening=false;
   /* Phones (especially iPhone/Safari) behave differently from a laptop: they do
      NOT reliably pop the mic-permission prompt from speech recognition alone, and
@@ -36678,37 +37642,50 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
       voiceRec.continuous = !IS_MOBILE;
       voiceRec.interimResults = !IS_MOBILE;
       voiceRec.onresult=function(ev){
-        /* Round 32 (#26): read ONLY the newest final phrase. The old loop joined every
-           phrase since listening began, so once "Whaly" had been heard a single time,
-           every later sentence still contained it and Whaly answered anything. */
-        var all='';
-        for(var i=ev.resultIndex;i<ev.results.length;i++){ if(ev.results[i].isFinal) all+=ev.results[i][0].transcript+' '; }
-        all=all.replace(/\s+/g,' ').trim(); if(!all) return;
+        /* Round 32 (#26): look only at the phrases that changed in THIS event. The old
+           loop joined every phrase since listening began, so once "Whaly" had been heard
+           once, every later sentence still contained it and Whaly answered anything.
+           The wake phrase is caught while it is still being spoken (interim result), so
+           Whaly reacts at once; the command is read from the finished phrase. */
         if(!enabledW()) return;
-        var m=all.match(WAKE);
         var H=window.WayLynRound32 && window.WayLynRound32.handleWake;
-        if(Date.now() < directUntil){
-          directUntil=0; setMicLive(false);
-          var cmd=(m && m.index<8 ? all.slice(m.index+m[0].length) : all).replace(/^[,\s]+/,'').trim();
-          if(cmd){ if(H && !pendingTerminal && !(panel && panel.classList.contains('show')) && H(cmd)===true) return; send(cmd); }
-          return;
+        var panelOpen=!!(panel && panel.classList.contains('show'));
+        function deliver(cmd){
+          if(H && !pendingTerminal && !panelOpen){ var r=H(cmd); if(r===true) return; }
+          open(); send(cmd);
         }
-        /* Ignore Whaly's / the guidance voice coming back through the speakers. */
-        if(synth && synth.speaking) return;
-        if(m && m.index<=12){
-          var after=all.slice(m.index+m[0].length).replace(/^[,\s]+/,'').trim();
-          if(H){
-            var r=H(after && after.length>1 ? after : '');
-            if(r==='listen'){ directUntil=Date.now()+9000; setMicLive(true); return; }
-            if(r) return;
+        function arm(silent){
+          setMicLive(true);
+          if(H && !panelOpen){ var r=H('', {silent:!!silent}); if(r) return; }
+          open(); if(!silent) say(greetLine());
+        }
+        for(var i=ev.resultIndex;i<ev.results.length;i++){
+          var res=ev.results[i], txt=((res[0]&&res[0].transcript)||'').replace(/\s+/g,' ').trim();
+          if(!txt) continue;
+          var w=wakeMatch(txt);
+          if(!res.isFinal){
+            if(w && armedIdx!==i && Date.now()>=directUntil && !isEcho(txt)){ armedIdx=i; directUntil=Date.now()+10000; arm(true); }
+            continue;
           }
-          open();
-          if(after && after.length>1){ say('On it.'); send(after); } else { say(greetLine()); directUntil=Date.now()+9000; setMicLive(true); }
+          if(isEcho(txt)){ if(armedIdx===i) armedIdx=-1; continue; }
+          var listening = Date.now()<directUntil;
+          if(listening || armedIdx===i || w){
+            var cmd=(w ? txt.slice(w.end) : txt).replace(/^[,\s.!?-]+/,'').trim();
+            var wasArmed = armedIdx===i; armedIdx=-1;
+            if(!cmd || cmd.length<2){
+              /* just "Hey Whaly" — answer, then take the next phrase as the request */
+              directUntil=Date.now()+10000; setMicLive(true);
+              if(w && !wasArmed) arm(false); else if(w) say(greetLine());
+              continue;
+            }
+            directUntil=0; setMicLive(false);
+            deliver(cmd);
+          }
         }
       };
       voiceRec.onerror=function(e){
         voiceOnAir=false;
-        var err = e && e.error;
+        var err = e && e.error; lastErr = err || '';
         if(err==='not-allowed' || err==='service-not-allowed'){
           /* Permission was refused/blocked — stop retrying and tell the driver
              exactly how to fix it instead of failing silently. */
@@ -36721,7 +37698,7 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
            restarts listening. */
       };
       voiceRec.onend=function(){ voiceOnAir=false; if(wantVoice && !voicePaused) setTimeout(startVoice, IS_MOBILE?250:400); };
-      voiceRec.start(); voiceOnAir=true; wantVoice=true;
+      voiceRec.start(); voiceOnAir=true; wantVoice=true; if(lastErr==='not-allowed'||lastErr==='service-not-allowed') lastErr='';
     }catch(e){ voiceOnAir=false; }
   }
   function toggleMic(){
@@ -37179,6 +38156,10 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
      when they finish — so every mic in the app works, never fighting the wake
      listener for the same microphone. */
   window.WLWhaly = { open:open, close:close, ask:function(t){ open(); setTimeout(function(){ send(t); },120); }, speak:speak, reply:reply, enabled:enabledW,
+    state:function(){ return { sr:!!SR, onAir:voiceOnAir, enabled:enabledW(), paused:voicePaused, blocked:/not-allowed/.test(lastErr), err:lastErr }; },
+    startListening:function(){ if(!SR) return; primeMic().then(function(ok){ if(!ok){ lastErr='not-allowed'; return; } voicePaused=false; wantVoice=true; if(!voiceOnAir) startVoice(true); }); },
+    listenFollowUp:function(ms){ if(!SR||!enabledW()) return; directUntil=Date.now()+(ms||9000); setMicLive(true); if(!voiceOnAir && !voicePaused){ try{ startVoice(true); }catch(e){} } },
+    clearChat:function(){ try{ conv.length=0; save(K_CONV,conv); if(log) log.innerHTML=''; directUntil=0; setMicLive(false); }catch(e){} },
     askAirportTerminal:askAirportTerminal,
     pauseVoice:function(){ voicePaused=true; if(voiceRec){ try{ voiceRec.stop(); }catch(e){} } },
     resumeVoice:function(){ voicePaused=false; setTimeout(startVoice, 600); } };
@@ -38514,19 +39495,6 @@ html body.panel-open #r32WxCard { left: calc(50% + var(--panel-w, 400px) / 2); w
 #r31Guide .r31-plan li { font-size: 1.02rem !important; padding-top: 10px !important; padding-bottom: 10px !important; }
 #r31Guide .r31-plan li b { font-weight: 700 !important; }
 #r31Guide .r31-plan li.z b { font-size: .95rem !important; }
-/* Trip overview during navigation */
-html body.navigating #tripSheet .ts-inner { height: max(260px, calc(var(--r28-fab-top, 700px) - var(--r28-speed-bottom, 150px) - 22px)) !important; }
-html body #tripSheet .ts-body { flex: 1 0 60% !important; min-height: 60% !important; }
-html body #tripSheet .ts-title { font-size: .92rem !important; font-weight: 600 !important; }
-html body #tripSheet .ts-title b { display: inline-block; background: #0d1b2e; color: #fff !important; padding: 3px 10px 4px; border-radius: 999px; font-size: .95rem; margin-left: 4px; }
-html body #tripSheet .ts-title b::before { content: "🏁 "; }
-html body #tripSheet .ts-kpi b { font-size: 1rem !important; }
-html body #tripSheet .ts-instr { font-size: 1rem !important; }
-/* Route details (steps) */
-#stepsModal .wl-modal-inner { display: flex !important; flex-direction: column !important; max-height: 86vh !important; }
-#stepsModal #stepsModalTitle { font-size: .95rem !important; }
-#stepsModal #stepsModalBody { flex: 1 0 60% !important; min-height: 60vh !important; overflow-y: auto !important; }
-
 /* ---- 40 + 41 · arrival / miles / time box ≤ 40 % wide, End beside Time left ---- */
 @media (min-width: 641px) {
   html body.navigating #navBar#navBar#navBar#navBar {
@@ -38649,13 +39617,144 @@ html body.navigating #r32EndNav { display: inline-flex; }
 #r32LabRes h4 { margin: 14px 0 4px; }
 @media (max-width: 640px) { #r32Lab { top: auto; height: 62vh; left: 10px; right: 10px; width: auto; } }
 
-/* ---- 38 · 3D-lite when the 3D engine can't run (Tesla, old WebGL, lost GPU context) ---- */
-html body.navigating.r32-tilt #map { transform: perspective(1100px) rotateX(40deg) scale(1.32) !important; transform-origin: 50% 64% !important; }
-html.wl-course body.navigating.r32-tilt #map { transform: perspective(1100px) rotateX(40deg) rotate(var(--wl-rot, 0deg)) scale(1.32) !important; transform-origin: 50% 50% !important; }
-#r28ViewCtl button.r32-lite::after { content: " lite"; font-size: .7em; opacity: .8; }
+/* ---- 38 · Tesla: the flat map is never tilted or rotated (that left white wedges) ---- */
 /* Tesla screen: bigger touch targets for the view switch and the trip box buttons */
 html.wl-tesla #r28ViewCtl button { min-height: 48px !important; min-width: 64px !important; font-size: 1.02rem !important; }
 html.wl-tesla #r28NavView, html.wl-tesla body.navigating #navBar #r32EndNav { min-height: 52px !important; }
+
+/* ======================================================================
+   ROUND 32 · follow-up
+   ====================================================================== */
+/* ---- 1 · detailed trip, Google Maps style (navigation trip sheet) ---- */
+html body #tripSheet#tripSheet .ts-inner { font-family: var(--font-ui, system-ui, sans-serif) !important; }
+html body.navigating #tripSheet#tripSheet .ts-inner { width: min(360px, calc(100vw - 20px)) !important; }
+html body #tripSheet#tripSheet .ts-head { padding: 10px 14px 8px !important; border-bottom: 1px solid #e8eaed !important; }
+html body #tripSheet#tripSheet .ts-title { font-size: .86rem !important; font-weight: 500 !important; color: #5f6368 !important; line-height: 1.3 !important;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; }
+html body #tripSheet#tripSheet .ts-title .r32-ts-dest { color: #202124 !important; font-weight: 600; }
+html body #tripSheet#tripSheet .ts-head-top { align-items: center !important; gap: 8px; }
+html body #tripSheet#tripSheet #tsClose { width: 30px !important; height: 30px !important; min-width: 30px; font-size: 14px !important; }
+html body #tripSheet#tripSheet .ts-kpis { display: block !important; margin-top: 6px !important; gap: 0 !important; }
+.r32-ts-dur b { font-size: 1.32rem; font-weight: 500; color: #202124; }
+.r32-ts-dur span { font-size: 1.02rem; color: #5f6368; }
+.r32-ts-dur.r32-clear b { color: #188038; }
+.r32-ts-dur.r32-slow b { color: #e37400; }
+.r32-ts-dur.r32-heavy b { color: #d93025; }
+.r32-ts-sub { font-size: .8rem; color: #5f6368; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+html body #tripSheet#tripSheet .ts-traffic { margin-top: 6px !important; }
+.r32-ts-bar { display: flex; height: 4px; border-radius: 4px; overflow: hidden; gap: 2px; }
+.r32-ts-bar i { display: block; min-width: 0; }
+.r32-ts-tline { font-size: .76rem; color: #5f6368; margin-top: 4px; }
+.r32-ts-note { font-size: .76rem; line-height: 1.35; color: #8a5300; background: #fef7e0; border-radius: 8px; padding: 6px 8px; }
+html body #tripSheet#tripSheet .ts-body { flex: 1 1 auto !important; min-height: 0 !important; padding: 0 !important; }
+html body #tripSheet#tripSheet .ts-row { display: flex !important; gap: 10px !important; padding: 9px 14px 8px !important; border-bottom: 1px solid #f1f3f4 !important; background: transparent !important; }
+html body #tripSheet#tripSheet .ts-row.now { background: #e8f0fe !important; }
+html body #tripSheet#tripSheet .ts-rail { width: 22px !important; flex: 0 0 22px !important; }
+html body #tripSheet#tripSheet .ts-ico { font-size: .95rem !important; line-height: 1 !important; }
+html body #tripSheet#tripSheet .ts-tick { display: none !important; }
+html body #tripSheet#tripSheet .ts-main { display: flex !important; flex-direction: column !important; min-width: 0 !important; gap: 2px; }
+html body #tripSheet#tripSheet .ts-instr { order: 1; font-size: .9rem !important; line-height: 1.32 !important; color: #202124 !important; font-weight: 400 !important; }
+html body #tripSheet#tripSheet .ts-instr b { font-weight: 600 !important; }
+html body #tripSheet#tripSheet .ts-when { order: 2; display: flex !important; gap: 6px; align-items: baseline; }
+html body #tripSheet#tripSheet .ts-dist { font-size: .76rem !important; font-weight: 500 !important; color: #5f6368 !important; }
+html body #tripSheet#tripSheet .ts-eta { font-size: .76rem !important; color: #80868b !important; }
+html body #tripSheet#tripSheet .ts-meta { order: 3; }
+html body #tripSheet#tripSheet .ts-meta svg { height: 18px !important; width: auto !important; }
+html body #tripSheet#tripSheet #tsMore { font-size: .8rem !important; padding: 8px 14px !important; }
+.r32-ts-destfoot { padding: 10px 14px 6px; display: flex; flex-direction: column; gap: 2px; }
+.r32-ts-destfoot b { font-size: .95rem; color: #202124; font-weight: 600; }
+.r32-ts-destfoot span { font-size: .78rem; color: #5f6368; line-height: 1.35; }
+html body #tripSheet#tripSheet .ts-src { font-size: .66rem !important; padding: 4px 14px 10px !important; color: #9aa0a6 !important; }
+
+/* ---- 1 · route details (Details button), Google Maps style ---- */
+#stepsModal .wl-modal-inner { display: flex !important; flex-direction: column !important; width: min(420px, calc(100vw - 20px)) !important; max-height: 86vh !important; padding: 0 !important; font-family: var(--font-ui, system-ui, sans-serif) !important; }
+#stepsModal #stepsModalTitle { display: block !important; padding: 14px 16px 10px !important; margin: 0 !important; border-bottom: 1px solid #e8eaed; font-size: .86rem !important; text-transform: none !important; letter-spacing: 0 !important; }
+.r32-sd-from { color: #5f6368; font-weight: 400; }
+.r32-sd-from b { color: #202124; font-weight: 500; }
+.r32-sd-to { color: #202124; font-weight: 500; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#stepsModal #stepsModalBody { flex: 1 1 auto !important; min-height: 0 !important; overflow-y: auto !important; padding: 0 !important; }
+.r32-sd-head { padding: 12px 16px; border-bottom: 1px solid #e8eaed; }
+.r32-sd-dur b { font-size: 1.45rem; font-weight: 400; color: #202124; }
+.r32-sd-dur span { font-size: 1.15rem; color: #5f6368; }
+.r32-sd-dur.r32-clear b { color: #188038; } .r32-sd-dur.r32-slow b { color: #e37400; } .r32-sd-dur.r32-heavy b { color: #d93025; }
+.r32-sd-via { font-size: .86rem; color: #5f6368; margin-top: 4px; }
+.r32-sd-note { font-size: .84rem; color: #5f6368; margin-top: 2px; }
+.r32-sd-warn { font-size: .86rem; color: #202124; font-weight: 600; margin-top: 4px; }
+.r32-sd-origin { padding: 12px 16px 6px; font-size: 1rem; font-weight: 500; color: #202124; }
+.r32-sd-step { display: flex; gap: 12px; padding: 8px 16px 0; }
+.r32-sd-ico { flex: 0 0 22px; text-align: center; font-size: .95rem; line-height: 1.4; color: #5f6368; }
+.r32-sd-main { flex: 1 1 auto; min-width: 0; }
+.r32-sd-txt { font-size: .9rem; line-height: 1.38; color: #202124; }
+.r32-sd-meta { display: flex; align-items: center; gap: 10px; font-size: .76rem; color: #5f6368; padding: 6px 0 8px; }
+.r32-sd-meta::after { content: ""; flex: 1 1 auto; height: 1px; background: #e8eaed; }
+.r32-sd-dest { padding: 10px 16px 16px; display: flex; flex-direction: column; gap: 2px; }
+.r32-sd-dest b { font-size: 1rem; font-weight: 500; color: #202124; }
+.r32-sd-dest span { font-size: .84rem; color: #5f6368; line-height: 1.35; }
+
+/* ---- 3 · "Hey Whaly" status pill + listening glow ---- */
+#aiDock .r32-wake { margin-top: 8px; border: 1px solid #d0d7de; background: #fff; color: #57606a; border-radius: 999px; padding: 4px 12px; font: 700 .74rem/1.2 var(--font-ui, system-ui, sans-serif); cursor: pointer; white-space: nowrap; }
+#aiDock .r32-wake.on { background: #e6f4ea; border-color: #34a853; color: #137333; }
+#aiDock .r32-wake.on::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #34a853; margin-right: 5px; vertical-align: 1px; animation: r32Blink 1.6s infinite; }
+#aiDock .r32-wake.na { cursor: default; }
+#aiDock.r32-listening { box-shadow: 0 0 0 3px #34a853, 0 12px 36px rgba(0,0,0,.28) !important; }
+#aiDock.r32-listening #aiInput { border-color: #34a853 !important; }
+
+/* ---- 4 · night 2D navigation: lift the dark basemap a little (roads are repainted in script) ---- */
+html body.navigating.r32-night2d #map .maplibregl-canvas { filter: brightness(1.22) contrast(1.02) !important; }
+html body.navigating.r32-night2d.osm-base .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(1.32) contrast(.85) saturate(.7) !important; }
+
+/* ---- 6 · One-Prompt AI Planner is live ---- */
+html body #wlShell .r32-ai-nav, html body #wlNav .r32-ai-nav { color: var(--p, #1a73e8) !important; font-weight: 700 !important; text-decoration: none !important; }
+#wlShell .r32-try-ai { display: inline-flex; align-items: center; gap: 8px; border: 0; border-radius: 999px; background: var(--p, #1a73e8); color: #fff; font-weight: 800; padding: 10px 18px; cursor: pointer; margin-bottom: 10px; font-size: .95rem; }
+
+/* ---- 7 · arrow from the logo to Click Map ---- */
+#wlShell .r32-point { display: inline-flex; align-items: center; color: var(--p, #1a73e8); margin-left: auto; margin-right: -4px; flex: 0 0 auto; animation: r32Nudge 1.3s ease-in-out infinite; }
+@media (min-width: 1001px) { #wlShell .top-nav { margin-left: 0 !important; } }
+@media (max-width: 1000px) { #wlShell .r32-point { order: 0; margin: 0 2px; transform: scaleX(-1); animation: r32NudgeL 1.3s ease-in-out infinite; } #wlShell .r32-point svg { width: 30px; height: 16px; } }
+@media (max-width: 560px) { #wlShell .r32-point { display: none; } }
+@keyframes r32Nudge { 0%, 100% { transform: translateX(-3px); } 50% { transform: translateX(4px); } }
+@keyframes r32NudgeL { 0%, 100% { transform: scaleX(-1) translateX(-3px); } 50% { transform: scaleX(-1) translateX(4px); } }
+@media (prefers-reduced-motion: reduce) { #wlShell .r32-point { animation: none; } }
+
+/* ======================================================================
+   ROUND 32b
+   ====================================================================== */
+/* ---- #2 · a smaller Whaly box; mic · Plan Trip · Recent trips on one line ---- */
+@media (min-width: 761px) {
+  html body #aiDock { width: min(360px, calc(100vw - 32px)) !important; }
+}
+html body #aiDock .ai-head { padding: 10px 12px 6px !important; gap: 8px !important; }
+html body #aiDock .ai-head b, html body #aiDock .ai-titles28 b, html body #aiDock .ai-title { font-size: 1.02rem !important; }
+html body #aiDock .ai-mark.r32-speaker { width: 30px !important; height: 30px !important; }
+html body #aiDock .ai-mark.r32-speaker svg { width: 18px; height: 18px; }
+html body #aiDock .ai-field { padding: 0 12px !important; }
+html body #aiDock .ai-field #aiInput { min-height: 42px !important; height: 42px !important; font-size: .92rem !important; padding: 10px 12px !important; }
+html body #aiDock .r32-ai-acts { display: flex !important; flex-wrap: nowrap !important; align-items: center !important; justify-content: center !important;
+  gap: 8px !important; padding: 10px 12px 4px !important; }
+html body #aiDock .r32-ai-acts > * { margin: 0 !important; flex: 0 0 auto; height: 40px !important; box-sizing: border-box !important; align-self: center !important; }
+html body #aiDock .r32-ai-acts #r31Mic { width: 40px !important; min-width: 40px !important; height: 40px !important; }
+html body #aiDock .r32-ai-acts #aiGo { min-width: 0 !important; height: 40px !important; padding: 0 18px !important; font-size: .92rem !important; line-height: 40px !important; }
+html body #aiDock .r32-ai-acts #r32AiHist { height: 40px !important; padding: 0 12px !important; font-size: .82rem !important; display: inline-flex !important; align-items: center !important; gap: 4px; white-space: nowrap; }
+html body #aiDock .r32-ai-hist { padding: 0 12px 8px !important; }
+html body #aiDock .r32-ai-hist .r32-histbox { margin-top: 6px; max-height: 220px; }
+html body #aiDock .r32-wake { margin-top: 6px !important; font-size: .7rem !important; padding: 3px 10px !important; }
+@media (max-width: 380px) { html body #aiDock .r32-ai-acts #aiGo { padding: 0 12px !important; } html body #aiDock .r32-ai-acts #r32AiHist { padding: 0 9px !important; } }
+
+/* ---- #6 · the logo takes you home ---- */
+html body #brand { cursor: pointer !important; pointer-events: auto !important; }
+html body #brand:hover { filter: brightness(1.06); }
+html body #brand:focus-visible { outline: 2px solid var(--signal, #1a73e8); outline-offset: 3px; border-radius: 12px; }
+
+#tripPanel .tp-head .r32-tphome { display: inline-flex; align-items: center; gap: 5px; border: 0; background: transparent; cursor: pointer; padding: 4px 6px 4px 2px;
+  border-radius: 10px; font: 800 1rem/1 var(--font-ui, system-ui, sans-serif); color: var(--text-bright, #1f2328); flex: 0 0 auto; margin-right: 2px; }
+#tripPanel .tp-head .r32-tphome:hover { background: rgba(26,115,232,.08); }
+#tripPanel .tp-head .r32-tphome svg { width: 24px; height: 24px; }
+#tripPanel .tp-head .r32-tphome b { color: var(--signal, #1a73e8); font-weight: 800; }
+#tripPanel .tp-head .r32-tphome i { font-style: normal; color: #34a853; }
+#tripPanel .tp-head .tp-title { font-size: 1.1rem !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+
+/* ---- #8 · while the 2D map is turned we drag it ourselves ---- */
+html.wl-course body.navigating #map { touch-action: none; }
 </style>
 
 </body>
