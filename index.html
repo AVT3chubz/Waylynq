@@ -8229,7 +8229,7 @@ body.light-mode .wl27-note { background: rgba(0, 0, 0, .035); }
           <span class="badge">&#9889; Works in your vehicle&rsquo;s browser</span>
           <h1>The First AI Navigation App</h1>
           <p>Describe the whole trip in one line and WayLynQ sets itself up &mdash; route, stops, layers, and voice.</p>
-          <button type="button" id="heroOpenMap" onclick="if(window.WLGo)WLGo('maps');" style="display:inline-flex;align-items:center;gap:9px;align-self:flex-start;background:#fff;color:#0d1524;border:0;border-radius:12px;padding:13px 20px;font-weight:800;font-size:15px;cursor:pointer;box-shadow:0 10px 24px rgba(0,0,0,.35);margin:2px 0 10px;font-family:inherit">&#128506;&#65039; Open the map &mdash; <span style="color:#1f9d57">no sign-in needed</span></button>
+          <button type="button" id="heroOpenMap" onclick="if(window.WLGo)WLGo('maps');" style="display:inline-flex;align-items:center;gap:9px;align-self:flex-start;background:#fff;color:#0d1524;border:0;border-radius:12px;padding:13px 20px;font-weight:800;font-size:15px;cursor:pointer;box-shadow:0 10px 24px rgba(0,0,0,.35);margin:2px 0 10px;font-family:inherit"><span class="r32-up" aria-hidden="true">&#11014;&#65039;</span> Click Map Above <span style="color:#1f9d57;font-weight:700">&middot; no sign-in needed</span></button>
           <p class="no-login-note" style="margin:0 0 12px;color:#9fd0ff;font-size:13px;font-weight:600">Map, Trip Planner &amp; Nearby are free to use right now &mdash; sign in only to save &amp; share trips.</p>
           <div class="modes">
             <span class="mode-chip">&#128663; Car</span>
@@ -8305,7 +8305,7 @@ body.light-mode .wl27-note { background: rgba(0, 0, 0, .035); }
           <div class="ai-demo-bar">
             <span class="ai-demo-ico">&#10022;</span>
             <span class="ai-demo-txt">Boston tonight, stop for coffee and a charge, well-lit roads, music on</span>
-            <span class="ai-demo-go">Plan it</span>
+            <span class="ai-demo-go">Plan Trip</span>
           </div>
           <ul class="ai-demo-out">
             <li><b>&#10003;</b><span>Routed to <b>Boston, MA</b> &middot; 215 mi &middot; 3 hr 32 min</span></li>
@@ -8748,7 +8748,7 @@ body.light-mode .wl27-note { background: rgba(0, 0, 0, .035); }
   </div>
   <div class="ai-field">
     <textarea id="aiInput" rows="1" placeholder="Hey Whaly, Take me to Times Square"></textarea>
-    <button class="ai-go" id="aiGo" type="button">Plan it</button>
+    <button class="ai-go" id="aiGo" type="button">Plan Trip</button>
   </div>
   <div class="ai-chips" id="aiChips"></div>
   <div class="ai-out" id="aiOut"></div>
@@ -13425,7 +13425,8 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     factorSmoothed = factorSmoothed ? factorSmoothed * warm + rawFactor * (1 - warm) : rawFactor;
     const factor = factorSmoothed;
     const plannedLeft = Math.max(0, navTotalDur - plannedDurationAt(proj.distAlong));
-    const remainDur = plannedLeft * factor;
+    /* Round 32: traffic-aware for the road ahead, live pace only for the next stretch. */
+    const remainDur = r32RemainDur(plannedLeft, factor, proj.distAlong);
     navRemainDur = remainDur;
     navFactor = factor;
 
@@ -13436,7 +13437,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
        climb by a single minute on a momentary slowdown: on a long run it
        has to fall by two before it is worth re-reading. */
     const drift = shownMin == null ? 99 : minsLeft - shownMin;
-    if (shownMin == null || drift <= -1 || drift >= (minsLeft > 25 ? 2 : 1)) {
+    if (shownMin == null || drift <= -1 || drift >= 1) {
       shownMin = minsLeft;
       $('remainMin').textContent = fmtDuration(minsLeft * 60);
     }
@@ -13538,7 +13539,8 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
     const total = route.distance;
     const remainM = Math.max(0, total - proj.distAlong);
     const plannedLeft = Math.max(0, navTotalDur - plannedDurationAt(proj.distAlong));
-    navRemainDur = plannedLeft * (trafficMultiplier || 1);
+    r32EtaPrev = null;   /* Round 32: same traffic-aware estimate as every later fix */
+    navRemainDur = r32RemainDur(plannedLeft, trafficMultiplier || 1, proj.distAlong);
     factorSmoothed = 0; shownMin = null; shownMi = null;
 
     const step = navSteps[navStepIndex];
@@ -14420,7 +14422,9 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
         let from = originPlace;
         if (!from && typeof livePosition !== 'undefined' && livePosition) from = { lat: livePosition.lat, lng: livePosition.lng, name: 'Your location', label: 'Your location' };
         const km = from ? haversine({ lat: from.lat, lng: from.lng }, { lat: to.lat, lng: to.lng }) / 1000 : null;
-        const fly = km != null && km > 500;   // beyond a sensible drive → fly
+        /* Round 32: fly when the destination is OVERSEAS (no road connects), not merely far. */
+        const ov = from ? await r32IsOverseas(from, to) : null;
+        const fly = !!(ov && ov.overseas);
         destPlace = to; if (from) originPlace = from;
         if (fly && typeof enterFlyMode === 'function') { enterFlyMode(); return { ok: true, mode: 'fly', name: to.name || to.label, km: Math.round(km) }; }
         return { ok: true, mode: 'drive', name: to.name || to.label, km: km != null ? Math.round(km) : null };
@@ -16533,8 +16537,11 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
         const along = distanceAlongRoute(st.place.lat, st.place.lng);
         if (along != null && along * 1609.34 < (navStepStart[i] || 0)) dwell += (st.dwellMinutes || 0) * 60000;
       }
-      out.push({ step: navSteps[i], idx: i, dist: dist, toGo: toGo, eta: Date.now() + dur * 1000 + dwell });
+      out.push({ step: navSteps[i], idx: i, dist: dist, toGo: toGo, eta: Date.now() + dur * 1000 + dwell, _d: dur, _w: dwell });
     }
+    /* Round 32: every row runs on the same traffic-aware clock as the headline Time left. */
+    const lastD = out.length ? out[out.length - 1]._d : 0;
+    if (lastD > 0 && navRemainDur > 0) { const k = navRemainDur / lastD, t0 = Date.now(); out.forEach((it) => { it.eta = t0 + it._d * k * 1000 + it._w; }); }
     return out;
   }
 
@@ -18406,7 +18413,11 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       const from = plan.origin ? (await geocode(plan.origin).catch(() => null)) || await resolveOrigin() : await resolveOrigin();
       modeSelect.value = normalizeMode(plan.mode);
       clearStops();
-      await planRoute(from, dest, modeSelect.value, 'ai');
+      try { await planRoute(from, dest, modeSelect.value, 'ai'); }
+      catch (e) {
+        if (e && e.wlOverseas) { aiSay('ok', '\u2708\uFE0F <b>' + esc(dest.name || dest.label) + '</b> is overseas \u2014 no road goes there, so Flight mode is open with the nearest airports.'); return; }
+        throw e;
+      }
       const r = allRoutes[activeRouteIndex];
       aiSay('ok', 'Routed to <b>' + esc(dest.name || dest.label) + '</b> \u00b7 ' +
         toMiles(r.distance).toFixed(1) + ' mi \u00b7 ' + fmtDuration(r.duration * trafficMultiplier));
@@ -25784,7 +25795,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
           near: at ? { lat: +(+at.lat).toFixed(2), lng: +(+at.lng).toFixed(2) } : null,   // about 1 km, enough to disambiguate
           locale: navigator.language || 'en', now: new Date().toString().slice(0, 24)
         })
-      }), 9000);
+      }), 2500);   /* Round 32: answers within ~2.5 s or the on-device reader takes over */
       const ct = res.headers.get('content-type') || '';
       if (ct.indexOf('json') < 0) { AI.serverDown = true; throw new Error('no server model'); }
       const j = await res.json();
@@ -25798,9 +25809,9 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       if (AI.deviceDown || !LM || typeof LM.availability !== 'function') throw new Error('no on-device model');
       const a = await withTimeout(LM.availability(), 1500).catch(() => 'unavailable');
       if (a !== 'available') { AI.deviceDown = true; throw new Error('on-device model ' + a); }
-      const s = await withTimeout(LM.create({ initialPrompts: [{ role: 'system', content: SYSTEM }] }), 5000);
+      const s = await withTimeout(LM.create({ initialPrompts: [{ role: 'system', content: SYSTEM }] }), 1800);
       try {
-        const out = await withTimeout(s.prompt('Driver: ' + text + '\nNow: ' + new Date().toString().slice(0, 21), { responseConstraint: PLAN_SCHEMA }), 9000);
+        const out = await withTimeout(s.prompt('Driver: ' + text + '\nNow: ' + new Date().toString().slice(0, 21), { responseConstraint: PLAN_SCHEMA }), 2500);
         return sanitize(JSON.parse(out));
       } finally { g('model close', () => s.destroy && s.destroy()); }
     }
@@ -26187,7 +26198,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
       if (!plan) {
         plan = local;
         if (!plan.destination && !plan.nearestCategory && !(plan.stopCategories || []).length) {
-          const it = await withTimeout(intentOf(text), 2500).catch(() => null);
+          const it = await withTimeout(intentOf(text), 1200).catch(() => null);
           if (it) { plan.nearestCategory = it; plan.say = 'Finding the closest one.'; via = 'embeddings'; }
         }
       } else if (!plan.destination && !plan.nearestCategory && local.destination && /\b(to|towards?)\s/i.test(text)) {
@@ -28356,6 +28367,1666 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
   })();
   /* ===== end Round 31 ===== */
 
+  /* ======================================================================
+     ROUND 32 — punch-list items 23–46
+     Sits INSIDE the app closure (like Rounds 28–31) so it can read and
+     replace the real functions: aiRun, planRoute, onNavPosition, speak,
+     sampleLiveTraffic, syncTrafficButton, syncTrafficLegend.
+
+       23  Navigation Test Lab — repeatable simulated drives + accuracy report
+       24  "Open the map" → "Click Map Above ⬆"                (markup + CSS)
+       25  "Click Map" underlined in every menu                (CSS)
+       26  Wake word is strictly "Hey Whaly"                   (Whaly module)
+       27  Whaly On/Off switch in the POI rail
+       28  The Whaly prompt is open by default on Click Map
+       30  Person-speaking icon replaces the old mark beside the whale
+       31  Faster Whaly answers (local brain first, 2.5 s model cap, streaming)
+       32  "Plan it" → "Plan Trip"
+       33  Plan Trip + mic centred, Trip History button below
+       34  Recent-searches dropdown sits BELOW the field being typed in
+       35  "Recent trips" button beside "+ Add stop" in Driving directions
+       36  Whaly understands plain English for any navigation command
+           (12-hour forecast, trip status, next turn, limits, traffic, views…)
+       37  Detailed trip views: turn list ≥ 60 %, destination compact + clear
+       38  2D/3D on Tesla: tilted-2D fallback, context-loss recovery
+       39  Time left: traffic-aware for the road ahead, live pace only nearby
+       40  Arrival / miles / time box ≤ 40 % of the screen
+       41  End button beside Time left
+       42  Traffic on/off with the built-in key (no pasting), blue/yellow/orange,
+           refreshed ahead of the car every 60 s while driving
+       43  Lane strip with HOV lanes; HOV lanes measured separately when the
+           HOV lane is its own roadway
+       44  Driver's Guide (new + night drivers) with zone alerts, and a
+           Driver Dashboard (miles/day, speeding, energy) that can be emailed
+       45  Habit suggestions to cut energy, fuel, emissions and risk
+       46  Driving-pattern graphs and what smoother driving would save
+       +   One-prompt planner answers ANY prompt; overseas → Flight mode
+     ====================================================================== */
+
+  /* ---- helpers the in-place edits above call (hoisted to closure scope) ---- */
+  let r32EtaPrev = null;
+  /* Time left, the way Google/Waze do it: the next ~2.5 km at the pace the
+     car is actually doing, everything after that at the MEASURED speed of
+     each stretch (live traffic), or at the router's time × realism when no
+     feed is connected. A red light can no longer inflate the whole trip. */
+  function r32RemainDur(plannedLeft, factor, along) {
+    let est = plannedLeft * (factor || 1);
+    try {
+      const total = navTotalDist || 0;
+      if (plannedLeft > 0 && total > 0) {
+        const nearEnd = Math.min(total, along + 2500);
+        const nearPlan = Math.max(0, plannedDurationAt(nearEnd) - plannedDurationAt(along));
+        const nearT = nearPlan * clamp(factor || 1, 0.7, 2.4);
+        let farT = 0;
+        const flow = (liveFlow && trafficLive && liveFlow.length) ? liveFlow : null;
+        const base = clamp(trafficMultiplier || 1, 1, 1.8);
+        for (let a = nearEnd; a < total; a += 1000) {
+          const b = Math.min(total, a + 1000);
+          const dt = plannedDurationAt(b) - plannedDurationAt(a);
+          if (!(dt > 0)) continue;
+          let mult = base;
+          if (flow) {
+            const mid = (a + b) / 2;
+            let best = null, bd = Infinity;
+            for (let i = 0; i < flow.length; i++) { const dd = Math.abs(flow[i].at - mid); if (dd < bd) { bd = dd; best = flow[i]; } }
+            if (best && bd < 12000) mult = 1 / clamp(best.ratio, 0.18, 1.08);
+          }
+          farT += dt * mult;
+        }
+        if (flow) farT *= weatherFactor();
+        est = nearT + farT;
+      }
+      const now = Date.now();
+      if (r32EtaPrev && now - r32EtaPrev.t < 60000 && along >= r32EtaPrev.along - 150) {
+        /* Count down with the clock; let real changes in, but at most ~6 % per fix. */
+        const expected = Math.max(0, r32EtaPrev.v - (now - r32EtaPrev.t) / 1000);
+        const lim = Math.max(15, expected * 0.06);
+        est = clamp(est, expected - lim, expected + lim);
+      }
+      r32EtaPrev = { t: now, v: est, along: along };
+    } catch (e) { /* fall back to the original estimate */ }
+    return est;
+  }
+
+  /* Overseas = not on the same road-connected landmass. Countries are read
+     with one cached reverse-geocode each; if that service is down a coarse
+     continent box is used instead. */
+  const R32_AFEA = new Set(('al ad at by be ba bg hr cz dk ee fi fr de gr hu it xk lv li lt lu md mc me nl mk no pl pt ro ru sm rs sk si es se ch ua va gb gi ' +
+    'af am az bh bd bt kh cn ge in ir iq il jo kz kw kg la lb my mn mm np kp om pk ps qa sa sg sy tj th tr tm ae uz vn ye hk mo ' +
+    'dz ao bj bw bf bi cm cf td cd cg ci dj eg gq er sz et ga gm gh gn gw ke ls lr ly mw ml mr ma mz na ne ng rw sn sl so za ss sd tz tg tn ug eh zm zw').split(' '));
+  const R32_NA = new Set('us ca mx gt bz sv hn ni cr pa'.split(' '));
+  const R32_SA = new Set('co ve ec pe bo br py uy ar cl gy sr gf'.split(' '));
+  const R32_CC = new Map();
+  function r32Landmass(cc, p) {
+    cc = String(cc || '').toLowerCase();
+    if (!cc) return null;
+    if (cc === 'us' && p && p.lng < -150 && p.lat < 30) return 'hawaii';
+    if (R32_NA.has(cc)) return 'n-america';
+    if (R32_SA.has(cc)) return 's-america';
+    if (R32_AFEA.has(cc)) return 'afro-eurasia';
+    return 'island:' + cc;
+  }
+  function r32GuessLandmass(p) {
+    const la = p.lat, lo = p.lng;
+    if (lo < -150 && la < 30 && la > 15) return 'hawaii';
+    if (lo > 112 && lo < 155 && la < -10 && la > -45) return 'australia';
+    if (lo > 165 || (lo > 160 && la < -30)) return 'new-zealand';
+    if (lo > 129 && lo < 146 && la > 30 && la < 46) return 'japan';
+    if (lo > -25 && lo < -13 && la > 63 && la < 67) return 'iceland';
+    if (lo >= -170 && lo <= -52 && la >= 8) return 'n-america';
+    if (lo >= -82 && lo <= -34 && la < 13 && la > -56) return 's-america';
+    if (lo >= -18 && lo <= 180 && la > -36) return 'afro-eurasia';
+    return null;
+  }
+  async function r32Country(p) {
+    const key = (+p.lat).toFixed(2) + ',' + (+p.lng).toFixed(2);
+    if (R32_CC.has(key)) return R32_CC.get(key);
+    let cc = null;
+    try {
+      const c = new AbortController(); const t = setTimeout(() => c.abort(), 2500);
+      const r = await fetch(NOMINATIM_REV + '?format=json&zoom=3&addressdetails=1&lat=' + p.lat + '&lon=' + p.lng, { signal: c.signal });
+      clearTimeout(t);
+      const j = r.ok ? await r.json() : null;
+      cc = (j && j.address && j.address.country_code) || null;
+    } catch (e) { cc = null; }
+    R32_CC.set(key, cc);
+    return cc;
+  }
+  async function r32IsOverseas(from, to) {
+    try {
+      if (!from || !to || from.lat == null || to.lat == null) return null;
+      const km = haversine(from, to) / 1000;
+      if (km < 180) return { overseas: false, km: km };
+      const cc = await Promise.all([r32Country(from), r32Country(to)]);
+      const a = cc[0] ? r32Landmass(cc[0], from) : r32GuessLandmass(from);
+      const b = cc[1] ? r32Landmass(cc[1], to) : r32GuessLandmass(to);
+      if (!a || !b) return { overseas: false, km: km, unknown: true };
+      return { overseas: a !== b, km: km, from: a, to: b };
+    } catch (e) { return null; }
+  }
+
+  (() => {
+    const d = document;
+    const R32 = window.WayLynRound32 = { version: '32.0.0' };
+    const g = (label, fn, fb) => { try { const v = fn(); return v === undefined ? fb : v; } catch (e) { console.warn('WayLynQ R32 · ' + label, e); return fb; } };
+    const R28 = () => window.WayLynRound28 || {};
+    const LS = {
+      get(k, fb) { try { const v = localStorage.getItem('wl32:' + k); return v == null ? fb : JSON.parse(v); } catch (e) { return fb; } },
+      set(k, v) { try { localStorage.setItem('wl32:' + k, JSON.stringify(v)); } catch (e) {} }
+    };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    async function fetchJson(url, opts, ms) {
+      const c = new AbortController(); const t = setTimeout(() => c.abort(), ms || 6000);
+      try { const r = await fetch(url, Object.assign({ signal: c.signal }, opts || {})); if (!r.ok) throw new Error('HTTP ' + r.status); return await r.json(); }
+      finally { clearTimeout(t); }
+    }
+    const herePos = () => lastNavPos || livePosition || (originPlace ? { lat: originPlace.lat, lng: originPlace.lng } : null) ||
+      g('center', () => { const c = map.getCenter(); return { lat: c.lat, lng: c.lng }; }, null);
+    const isMapView = () => !d.body.classList.contains('shell-open');
+    const useF = () => /^en-(US|LR|MM)|^en$/i.test(navigator.language || 'en-US');
+    const el = (tag, attrs, html) => { const n = d.createElement(tag); Object.keys(attrs || {}).forEach((k) => n.setAttribute(k, attrs[k])); if (html != null) n.innerHTML = html; return n; };
+    const dayKey = (t) => { const x = new Date(t || Date.now()); return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0'); };
+
+    /* ====================================================================
+       27 + 28 — WHALY ON/OFF, AND THE PROMPT OPEN BY DEFAULT
+    ==================================================================== */
+    const WK = 'waylynq:whaly:enabled';
+    const whalyOn = () => { try { return localStorage.getItem(WK) !== 'false'; } catch (e) { return true; } };
+    R32.whalyOn = whalyOn;
+    let dockDismissed = false;
+    function showDefaultDock(force) {
+      if (!whalyOn() || navActive() || flyMode || !isMapView()) return;
+      if (dockDismissed && !force) return;
+      d.body.classList.add('r28-ai-active');
+      const dock = $('aiDock'); if (dock) dock.classList.remove('hidden');
+      const op = $('aiOpen'); if (op) op.classList.add('hidden');
+    }
+    R32.showDock = showDefaultDock;
+    function syncWhalyToggle() {
+      const on = whalyOn();
+      d.body.classList.toggle('r32-whaly-off', !on);
+      ['r32WhalyTgl', 'r32NavWhaly'].forEach((id) => {
+        const b = $(id); if (!b) return;
+        b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on));
+        b.title = on ? 'Whaly is on — tap to turn it off' : 'Whaly is off — tap to turn it on';
+        const l = b.querySelector('.qr-label, .r32-lbl'); if (l) l.textContent = on ? 'Whaly: On' : 'Whaly: Off';
+      });
+    }
+    function setWhaly(on, quiet) {
+      try { localStorage.setItem(WK, on ? 'true' : 'false'); } catch (e) {}
+      const W = window.WLWhaly;
+      if (!on) {
+        g('whaly off', () => { if (W) { if (W.close) W.close(); if (W.pauseVoice) W.pauseVoice(); } });
+        g('dock off', () => { $('aiDock').classList.add('hidden'); $('aiOpen').classList.add('hidden'); });
+      } else {
+        dockDismissed = false;
+        g('whaly on', () => { if (W && W.resumeVoice) W.resumeVoice(); });
+        showDefaultDock(true);
+      }
+      syncWhalyToggle();
+      if (!quiet) showBubble(on ? '🐋 Whaly is on. Say “Hey Whaly” or type in the box.' : '🐋 Whaly is off. It won’t pop up or listen until you switch it back on.');
+    }
+    R32.setWhaly = setWhaly;
+
+    function railButtons() {
+      const rail = $('quick-rail');
+      if (!rail) return;
+      if (!$('r32WhalyTgl')) {
+        const b = el('button', { id: 'r32WhalyTgl', type: 'button', class: 'qr-btn r32-tgl', role: 'switch' },
+          '<span class="qr-ico">🐋</span><span class="qr-label">Whaly: On</span><span class="r32-sw" aria-hidden="true"><i></i></span>');
+        b.addEventListener('click', (e) => { e.stopPropagation(); setWhaly(!whalyOn()); });
+        rail.insertBefore(b, rail.firstChild);
+      }
+      if (!$('r32DashBtn')) {
+        const b = el('button', { id: 'r32DashBtn', type: 'button', class: 'qr-btn' }, '<span class="qr-ico">📊</span><span class="qr-label">Dashboard</span>');
+        b.addEventListener('click', () => openDash('today'));
+        $('r32WhalyTgl').after(b);
+      }
+      if (!$('r32LabBtn')) {
+        const b = el('button', { id: 'r32LabBtn', type: 'button', class: 'qr-btn' }, '<span class="qr-ico">🧪</span><span class="qr-label">Test Lab</span>');
+        b.addEventListener('click', () => openLab());
+        const qh = $('qrHistory'); if (qh) qh.after(b); else rail.appendChild(b);
+      }
+      syncWhalyToggle();
+    }
+    function navMenuItems() {
+      const menu = $('navMenu');
+      if (!menu || $('r32NavDash')) return;
+      const sim = $('navSim');
+      const add = (id, html, fn) => { const b = el('button', { id: id, type: 'button' }, html); b.addEventListener('click', () => { menu.classList.add('hidden'); fn(); }); (sim || menu.lastChild).after ? (sim ? sim.after(b) : menu.appendChild(b)) : menu.appendChild(b); return b; };
+      add('r32NavWhaly', '🐋 <span class="r32-lbl">Whaly: On</span>', () => setWhaly(!whalyOn()));
+      add('r32NavLab', '🧪 Navigation Test Lab', () => openLab());
+      add('r32NavDash', '📊 Driver dashboard', () => openDash('today'));
+      syncWhalyToggle();
+      const app = $('wlMenu');
+      if (app && !$('r32AppDash')) {
+        const a = el('a', { id: 'r32AppDash', href: '#/maps' }, '<span>📊</span>Driver dashboard');
+        a.addEventListener('click', (e) => { e.preventDefault(); openDash('today'); });
+        const sep = app.querySelector('.wl-appmenu-sep'); app.insertBefore(a, sep || null);
+      }
+    }
+
+    /* ====================================================================
+       30 + 32 + 33 — THE WHALY PROMPT LAYOUT
+    ==================================================================== */
+    const SPEAKER = '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="9" cy="7.6" r="3.7" fill="currentColor"/>' +
+      '<path d="M2.4 20.6c.6-4 3.3-6.4 6.6-6.4s6 2.4 6.6 6.4z" fill="currentColor"/>' +
+      '<path d="M16.4 5.6c1.2 1.1 1.9 2.5 1.9 4.1s-.7 3-1.9 4.1M19.2 3.2c1.9 1.7 3 4 3 6.5s-1.1 4.8-3 6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>';
+    function dockLayout() {
+      const dock = $('aiDock');
+      if (!dock) return false;
+      const mark = dock.querySelector('.ai-mark');
+      if (mark && !mark.dataset.r32) {
+        mark.dataset.r32 = '1';
+        mark.innerHTML = SPEAKER;
+        mark.classList.add('r32-speaker');
+        mark.setAttribute('role', 'button'); mark.setAttribute('tabindex', '0');
+        mark.title = 'Talk to Whaly';
+        mark.addEventListener('click', () => { const m = $('r31Mic'); if (m) m.click(); });
+      }
+      const go = $('aiGo');
+      if (go && go.textContent.trim() !== 'Plan Trip') go.textContent = 'Plan Trip';
+      const mic = $('r31Mic'), field = dock.querySelector('.ai-field');
+      if (!mic || !go || !field) return false;
+      let row = $('r32AiActs');
+      if (!row) { row = el('div', { id: 'r32AiActs', class: 'r32-ai-acts' }); field.after(row); }
+      if (mic.parentNode !== row) row.appendChild(mic);
+      if (go.parentNode !== row) row.appendChild(go);
+      if (!$('r32AiHist')) {
+        const wrap = el('div', { class: 'r32-ai-hist' });
+        const hb = el('button', { id: 'r32AiHist', type: 'button', class: 'r32-hist-btn' }, '🕘 Trip History');
+        const box = el('div', { id: 'r32AiHistBox', class: 'r32-histbox' }); box.hidden = true;
+        hb.addEventListener('click', () => toggleHistory('r32AiHistBox', hb));
+        wrap.appendChild(hb); wrap.appendChild(box);
+        row.after(wrap);
+      }
+      const hide = $('aiHide');
+      if (hide && !hide.dataset.r32) { hide.dataset.r32 = '1'; hide.addEventListener('click', () => { dockDismissed = true; }); }
+      return true;
+    }
+
+    /* ---- trip history, shared by the Whaly box and the directions panel ---- */
+    function histHtml() {
+      const list = Store.get('history', []) || [];
+      const rec = Store.get('recents', []) || [];
+      if (!list.length) {
+        if (!rec.length) return '<div class="r32-hist-empty">No trips yet. Finished drives are saved here automatically.</div>';
+        return '<div class="r32-hist-sub">No finished drives yet — recent destinations:</div>' + rec.slice(0, 8).map((r, i) =>
+          '<div class="r32-hist-row"><span class="r32-hist-ico">📍</span><span class="r32-hist-txt"><b>' + esc(String(r.name || r.label).split(',')[0]) + '</b><small>' + esc(r.label || '') + '</small></span>' +
+          '<button type="button" data-r32rec="' + i + '">Go</button></div>').join('');
+      }
+      return list.slice(0, 15).map((t, i) => {
+        const when = new Date(t.at).toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + fmtClock(t.at);
+        return '<div class="r32-hist-row"><span class="r32-hist-ico">🕘</span><span class="r32-hist-txt"><b>' + esc(String(t.toLabel).split(',')[0]) + '</b>' +
+          '<small>' + esc(when) + ' · ' + t.miles + ' mi · ' + t.mins + ' min</small></span><button type="button" data-r32again="' + i + '">Go</button></div>';
+      }).join('');
+    }
+    function toggleHistory(boxId, btn) {
+      const box = $(boxId);
+      if (!box) return;
+      if (!box.hidden) { box.hidden = true; btn.classList.remove('on'); return; }
+      box.innerHTML = '<div class="r32-hist-head"><b>Recent trips</b><button type="button" class="r32-x" data-x aria-label="Close">✕</button></div>' + histHtml();
+      box.hidden = false; btn.classList.add('on');
+      box.querySelector('[data-x]').addEventListener('click', () => { box.hidden = true; btn.classList.remove('on'); });
+      const close = () => { box.hidden = true; btn.classList.remove('on'); };
+      box.querySelectorAll('[data-r32again]').forEach((b) => b.addEventListener('click', async () => {
+        const t = (Store.get('history', []) || [])[+b.dataset.r32again]; close();
+        if (t) await routeTo({ lat: t.lat, lng: t.lng, name: t.toLabel, label: t.toLabel });
+      }));
+      box.querySelectorAll('[data-r32rec]').forEach((b) => b.addEventListener('click', async () => {
+        const r = (Store.get('recents', []) || [])[+b.dataset.r32rec]; close();
+        if (r) await routeTo({ lat: r.lat, lng: r.lng, name: r.name, label: r.label });
+      }));
+    }
+
+    /* ====================================================================
+       34 + 35 — DRIVING DIRECTIONS PANEL
+    ==================================================================== */
+    function placeAc() {
+      [['tpFrom', 'tpAcFrom'], ['tpTo', 'tpAcTo']].forEach((p) => {
+        const F = $(p[0]), A = $(p[1]);
+        if (!F || !A || !A.parentElement) return;
+        const fr = F.getBoundingClientRect(), hr = A.parentElement.getBoundingClientRect();
+        if (!fr.height) return;
+        A.style.top = Math.round(fr.bottom - hr.top + 6) + 'px';
+        A.style.maxHeight = Math.max(160, Math.min(300, window.innerHeight - fr.bottom - 24)) + 'px';
+      });
+    }
+    function tpPanel() {
+      ['tpFrom', 'tpTo'].forEach((id) => {
+        const f = $(id);
+        if (f && !f.dataset.r32) { f.dataset.r32 = '1'; ['focus', 'input', 'click'].forEach((ev) => f.addEventListener(ev, placeAc, true)); }
+      });
+      const row = d.querySelector('#tripPanel .tp-share');
+      if (row && !$('r32TpHist')) {
+        const b = el('button', { id: 'r32TpHist', type: 'button', class: 'tp-add r32-tp-hist' }, '🕘 Recent trips');
+        row.insertBefore(b, row.firstChild);
+        const add = $('tpAddStop'); if (add) b.after(add);
+        const box = el('div', { id: 'r32TpHistBox', class: 'r32-histbox r32-tp-histbox' }); box.hidden = true;
+        row.after(box);
+        b.addEventListener('click', () => toggleHistory('r32TpHistBox', b));
+      }
+    }
+
+    /* ====================================================================
+       40 + 41 — NAV TRIP BOX: SMALLER, WITH END BESIDE TIME LEFT
+    ==================================================================== */
+    function endButton() {
+      const st = $('navStats');
+      if (!st || $('r32EndNav')) return;
+      const b = el('button', { id: 'r32EndNav', type: 'button', class: 'r32-endnav', title: 'End navigation', 'aria-label': 'End navigation' },
+        '<span aria-hidden="true">✕</span><b>End</b>');
+      b.addEventListener('click', (e) => { e.stopPropagation(); e.preventDefault(); g('end nav', () => exitNavMode()); });
+      const cell = $('remainMin') && $('remainMin').closest('.nb-stat');
+      if (cell) cell.after(b); else st.appendChild(b);
+    }
+
+    /* ====================================================================
+       42 — TRAFFIC WITHOUT PASTING A KEY
+    ==================================================================== */
+    const TKEY = 'waylyn:r32:trafficOn';
+    const trafficOn = () => { try { return localStorage.getItem(TKEY) !== 'false'; } catch (e) { return true; } };
+    const builtinKey = () => { try { const k = JSON.parse(localStorage.getItem('waylyn:trafficKey')); if (k) return k; } catch (e) {} return TRAFFIC_KEY_BUILTIN; };
+    if (trafficOn()) { if (!TRAFFIC_KEY) TRAFFIC_KEY = builtinKey(); } else TRAFFIC_KEY = '';
+
+    sampleLiveTraffic = async function r32SampleLiveTraffic(coords, opts) {
+      opts = opts || {};
+      if (!TRAFFIC_KEY || !coords || coords.length < 2) return null;
+      if (!opts.force && (liveFlowBusy || Date.now() - liveFlowAt < 60000)) return liveFlow;
+      liveFlowBusy = true; liveFlowAt = Date.now();
+      try {
+        const cum = cumulative(coords), total = cum[cum.length - 1];
+        const from = clamp(opts.from || 0, 0, total), to = clamp(opts.to == null ? total : opts.to, from, total);
+        const span = to - from;
+        if (span < 60) return liveFlow;
+        const N = opts.n || Math.min(24, Math.max(6, Math.round(span / 6000)));
+        const picks = [];
+        let ci = 0;
+        for (let i = 0; i < N; i++) {
+          const t = from + span * (i + 0.5) / N;
+          while (ci < cum.length - 1 && cum[ci] < t) ci++;
+          picks.push({ at: t, lat: coords[ci][0], lng: coords[ci][1] });
+        }
+        const url = TOMTOM_FLOW.replace('/10/json', '/' + (opts.zoom || 10) + '/json');
+        const one = (p) => fetchJson(url + '?key=' + encodeURIComponent(TRAFFIC_KEY) + '&point=' + p.lat.toFixed(5) + ',' + p.lng.toFixed(5) + '&unit=MPH', null, 3500)
+          .then((dd) => {
+            const f = dd && dd.flowSegmentData;
+            if (!f || !f.freeFlowSpeed) return null;
+            return { at: p.at, ratio: f.roadClosure ? 0 : f.currentSpeed / f.freeFlowSpeed, speed: f.currentSpeed, free: f.freeFlowSpeed, conf: f.confidence };
+          }).catch(() => null);
+        const got = (await Promise.all(picks.map(one))).filter(Boolean);
+        if (!got.length) return liveFlow;
+        const keep = (opts.merge && liveFlow) ? liveFlow.filter((f) => f.at < from - 200 || f.at > to + 200) : [];
+        liveFlow = keep.concat(got).sort((a, b) => a.at - b.at);
+        R32.trafficAt = Date.now();
+        return liveFlow;
+      } catch (e) { return liveFlow; }
+      finally { liveFlowBusy = false; }
+    };
+    syncTrafficButton = function r32SyncTrafficButton() {
+      const b = $('qrTraffic');
+      if (!b) return;
+      const on = !!TRAFFIC_KEY;
+      b.classList.toggle('active', on);
+      const l = b.querySelector('.qr-label');
+      if (l) l.textContent = on ? (trafficLive ? 'Traffic live' : 'Traffic on') : 'Traffic off';
+      b.title = on ? 'Live traffic is on — tap to hide it' : 'Traffic is off — tap to show live traffic';
+    };
+    syncTrafficLegend = function r32SyncTrafficLegend() {
+      const key = $('trafficKey');
+      if (!key || !key.style) return;
+      key.innerHTML = TRAFFIC_KEY
+        ? '<span class="tk"><span class="tk-bar" style="background:var(--traffic-clear)"></span>Clear</span>' +
+          '<span class="tk"><span class="tk-bar" style="background:var(--traffic-mod)"></span>Slow</span>' +
+          '<span class="tk"><span class="tk-bar" style="background:var(--traffic-heavy)"></span>Heavy</span>' +
+          (trafficLive ? '<span class="tk tk-live">● live</span>' : '')
+        : '<span class="tk tk-off">Traffic off · tap Traffic to show it</span>';
+    };
+    async function refreshTraffic(force) {
+      if (!TRAFFIC_KEY) return;
+      if (navActive() && navCoords && navCoords.length > 1) { await aheadTraffic(true); return; }
+      const route = allRoutes[activeRouteIndex];
+      if (!route) return;
+      const f = await sampleLiveTraffic(route.coords, { force: !!force });
+      if (f && allRoutes[activeRouteIndex] === route) {
+        trafficLive = true;
+        g('paint', () => renderRoutes(true, f));
+        syncTrafficButton(); syncTrafficLegend();
+      }
+    }
+    async function setTraffic(on) {
+      try { localStorage.setItem(TKEY, on ? 'true' : 'false'); } catch (e) {}
+      if (!on) {
+        TRAFFIC_KEY = ''; trafficLive = false; liveFlow = null; liveFlowAt = 0;
+        syncTrafficLegend(); syncTrafficButton();
+        g('repaint', () => renderRoutes(true));
+        showBubble('Traffic hidden.');
+        return;
+      }
+      TRAFFIC_KEY = builtinKey(); liveFlow = null; liveFlowAt = 0;
+      syncTrafficLegend(); syncTrafficButton();
+      showBubble('Live traffic on — blue is clear, yellow is slow, orange is heavy.');
+      await refreshTraffic(true);
+      if (!trafficLive && allRoutes.length) showBubble('Traffic is on, but the traffic service did not answer just now. It will retry every minute.');
+    }
+    R32.setTraffic = setTraffic;
+    R32.refreshTraffic = refreshTraffic;
+    function wireTrafficButton() {
+      const b = $('qrTraffic');
+      if (!b || b.dataset.r32) return;
+      const nb = b.cloneNode(true);           // drops the old "paste a key" handler
+      nb.dataset.r32 = '1';
+      b.replaceWith(nb);
+      nb.addEventListener('click', () => setTraffic(!TRAFFIC_KEY));
+      const key = $('trafficKey');
+      if (key && !key.dataset.r32) { key.dataset.r32 = '1'; key.addEventListener('click', (e) => { if (!TRAFFIC_KEY) { e.stopImmediatePropagation(); setTraffic(true); } }, true); }
+      syncTrafficButton(); syncTrafficLegend();
+    }
+    /* While driving: the next 20 km every 60 s at street-level precision,
+       the rest of the trip every 4 min. */
+    let aheadAt = 0, farAt = 0;
+    async function aheadTraffic(force) {
+      if (!TRAFFIC_KEY || !navActive() || !navCoords || navCoords.length < 2) return;
+      const now = Date.now();
+      const total = navTotalDist || 0, at = navDistAlong || 0;
+      let got = null;
+      if (force || now - aheadAt > 60000) {
+        aheadAt = now;
+        got = await sampleLiveTraffic(navCoords, { force: true, merge: true, from: at, to: Math.min(total, at + 20000), n: 8, zoom: 12 });
+      }
+      if (total - at > 20000 && (force || now - farAt > 240000)) {
+        farAt = now;
+        got = await sampleLiveTraffic(navCoords, { force: true, merge: true, from: at + 20000, to: total, n: 10 }) || got;
+      }
+      if (got && navActive()) {
+        trafficLive = true;
+        g('nav traffic', () => renderRoutes(true));
+        g('nav traffic ahead', () => updateTrafficAhead(navDistAlong));
+        g('nav traffic stat', () => updateTrafficStat());
+        syncTrafficButton(); syncTrafficLegend();
+      }
+    }
+
+    /* ====================================================================
+       43 — LANES AND HOV
+    ==================================================================== */
+    const LN = { at: null, t: 0, busy: false, road: null, hov: null, hovFlow: null };
+    function levelOf(ratio) { return ratio == null ? 'none' : ratio < 0.55 ? 'heavy' : ratio < 0.8 ? 'moderate' : 'clear'; }
+    function flowAt(along) {
+      if (!liveFlow || !liveFlow.length) return null;
+      let best = null, bd = Infinity;
+      liveFlow.forEach((f) => { const dd = Math.abs(f.at - along); if (dd < bd) { bd = dd; best = f; } });
+      return best && bd < 4000 ? best : null;
+    }
+    function parseLanes(tags) {
+      if (!tags) return null;
+      const oneway = /^(yes|1|true)$/.test(tags.oneway || '') || /^motorway$/.test(tags.highway || '');
+      const n = parseInt(oneway ? tags.lanes : (tags['lanes:forward'] || (tags.lanes ? Math.ceil(+tags.lanes / 2) : '')), 10);
+      const hovTag = oneway ? (tags['hov:lanes'] || tags['hov:lanes:forward']) : tags['hov:lanes:forward'];
+      const hovArr = hovTag ? hovTag.split('|').map((x) => /designated|lane/.test(x)) : null;
+      const count = Math.max(n || 0, hovArr ? hovArr.length : 0);
+      if (!count || count < 2) return null;
+      return { count: count, hov: hovArr || new Array(count).fill(false), name: tags.ref || tags.name || '' };
+    }
+    async function laneTick() {
+      const bar = $('r32Lanes');
+      if (!navActive()) { if (bar) bar.hidden = true; return; }
+      const p = lastNavPos;
+      if (!p || LN.busy) { paintLanes(); return; }
+      if (LN.at && haversine(LN.at, p) < 350 && Date.now() - LN.t < 90000) { paintLanes(); return; }
+      LN.busy = true; LN.at = { lat: p.lat, lng: p.lng }; LN.t = Date.now();
+      try {
+        const la = (+p.lat).toFixed(5), lo = (+p.lng).toFixed(5);
+        const q = '[out:json][timeout:8];(way(around:35,' + la + ',' + lo + ')[highway~"^(motorway|trunk|primary)$"];' +
+          'way(around:260,' + la + ',' + lo + ')[highway][hov~"^(designated|lane|yes)$"];);out tags geom;';
+        const j = await overpassFast(q);
+        const els = (j && j.elements) || [];
+        const main = els.find((x) => x.tags && !/^(designated|lane|yes)$/.test(x.tags.hov || '') && parseLanes(x.tags));
+        const sep = els.find((x) => x.tags && /^(designated|lane|yes)$/.test(x.tags.hov || '') && x.geometry && x.geometry.length);
+        LN.road = main ? parseLanes(main.tags) : null;
+        LN.hov = null; LN.hovFlow = null;
+        if (sep) {
+          /* A separate HOV roadway is its own traffic segment, so it can be measured on its own. */
+          let best = sep.geometry[0], bd = Infinity;
+          sep.geometry.forEach((n) => { const dd = haversine(p, { lat: n.lat, lng: n.lon }); if (dd < bd) { bd = dd; best = n; } });
+          LN.hov = { lat: best.lat, lng: best.lon, lanes: parseInt(sep.tags.lanes, 10) || 1 };
+          if (TRAFFIC_KEY) {
+            const r = await fetchJson(TOMTOM_FLOW.replace('/10/json', '/14/json') + '?key=' + encodeURIComponent(TRAFFIC_KEY) + '&point=' + best.lat.toFixed(5) + ',' + best.lon.toFixed(5) + '&unit=MPH', null, 3500).catch(() => null);
+            const f = r && r.flowSegmentData;
+            if (f && f.freeFlowSpeed) LN.hovFlow = { ratio: f.currentSpeed / f.freeFlowSpeed, speed: f.currentSpeed };
+          }
+        }
+      } catch (e) { /* keep last */ }
+      finally { LN.busy = false; }
+      paintLanes();
+    }
+    R32.laneTick = () => laneTick();
+    function paintLanes() {
+      let bar = $('r32Lanes');
+      const road = LN.road;
+      const hasHov = road && (road.hov.some(Boolean) || LN.hov);
+      if (!navActive() || !road || (!hasHov && road.count < 3)) { if (bar) bar.hidden = true; return; }
+      if (!bar) { bar = el('div', { id: 'r32Lanes', role: 'img' }); d.body.appendChild(bar); }
+      const f = flowAt(navDistAlong || 0);
+      const roadLvl = f ? levelOf(f.ratio) : 'none';
+      const ext = typeof window.WAYLYN_LANE_TRAFFIC === 'function' ? window.WAYLYN_LANE_TRAFFIC : null;   // optional lane-level feed
+      const lanes = [];
+      if (LN.hov && !road.hov.some(Boolean)) for (let i = 0; i < Math.min(2, LN.hov.lanes); i++) lanes.push({ hov: true, sep: true });
+      for (let i = 0; i < road.count; i++) lanes.push({ hov: !!road.hov[i], sep: false });
+      const lvl = (ln) => {
+        if (ln.lvl) return ln.lvl;
+        if (ln.hov && LN.hovFlow) return levelOf(LN.hovFlow.ratio);
+        return roadLvl;
+      };
+      if (ext && !LN.extBusy) {
+        LN.extBusy = true;
+        Promise.resolve(ext(lastNavPos.lat, lastNavPos.lng, lanes.map((l) => (l.hov ? 'hov' : 'general')))).then((arr) => {
+          if (Array.isArray(arr)) lanes.forEach((l, i) => { if (arr[i]) l.lvl = arr[i]; });
+        }).catch(() => {}).then(() => { LN.extBusy = false; });
+      }
+      const word = { heavy: 'heavy', moderate: 'slow', clear: 'clear', none: 'no reading' };
+      const hovMeasured = !!LN.hovFlow;
+      bar.innerHTML = '<div class="r32-lanes-row">' + lanes.map((l) => {
+        const lv = lvl(l);
+        return '<span class="r32-lane lv-' + lv + (l.hov ? ' hov' : '') + (l.hov && !hovMeasured && !l.lvl ? ' est' : '') + '" title="' +
+          (l.hov ? 'HOV lane — ' : 'Lane — ') + word[lv] + (l.hov && !hovMeasured && !l.lvl ? ' (whole-road reading)' : '') + '">' + (l.hov ? '◇' : '') + '</span>';
+      }).join('') + '</div><div class="r32-lanes-cap">' +
+        (hasHov ? (hovMeasured ? 'HOV ' + word[levelOf(LN.hovFlow.ratio)] + ' · ' + Math.round(LN.hovFlow.speed) + ' mph · measured'
+          : 'HOV lane · same reading as the road') : esc(road.name || 'Lanes')) +
+        (f ? ' · road ' + Math.round(f.speed) + ' mph' : '') + '</div>';
+      bar.hidden = false;
+    }
+
+    /* ====================================================================
+       FLIGHT WHEN OVERSEAS
+    ==================================================================== */
+    function goFly(from, to, ov) {
+      originPlace = from; destPlace = to;
+      g('fly', () => enterFlyMode());
+      const name = String(to.name || to.label || 'That place').split(',')[0];
+      const msg = ov && ov.noroad
+        ? '✈️ No road connects to ' + name + ', so Flight mode is open with the nearest airports.'
+        : '✈️ ' + name + ' is overseas (' + Math.round(ov && ov.km || 0).toLocaleString() + ' km), so Flight mode is open with the nearest airports.';
+      R32.lastFly = { name: name, msg: msg, at: Date.now() };
+      setTimeout(() => { showBubble(msg); speak(name + ' is overseas, so I opened flight options.', true); }, 80);
+    }
+    const prevPlanRoute = planRoute;
+    planRoute = async function r32PlanRoute(from, to, mode, src) {
+      if (from && to && !flyMode && src !== 'adjust') {
+        const ov = await r32IsOverseas(from, to);
+        if (ov && ov.overseas) { goFly(from, to, ov); const e = new Error('overseas'); e.wlOverseas = true; throw e; }
+      }
+      try { return await prevPlanRoute.apply(this, arguments); }
+      catch (e) {
+        /* Only a real "no road between these points" — never a slow or offline router. */
+        const noRoad = e && (e.wlKind === 'error' || /no route|NoRoute|HTTP 400/i.test(e.message || '')) && !/did not answer|could not reach/i.test(e.message || '');
+        if (noRoad && !e.wlOverseas && from && to && !flyMode && haversine(from, to) > 300000) {
+          goFly(from, to, { km: haversine(from, to) / 1000, noroad: true });
+          e.wlOverseas = true;
+        }
+        throw e;
+      }
+    };
+
+    /* ====================================================================
+       36 — WHALY'S BRAIN: plain English → a precise answer or action
+    ==================================================================== */
+    const WMO = { 0: ['☀️', 'clear'], 1: ['🌤️', 'mostly clear'], 2: ['⛅', 'partly cloudy'], 3: ['☁️', 'overcast'], 45: ['🌫️', 'fog'], 48: ['🌫️', 'freezing fog'],
+      51: ['🌦️', 'light drizzle'], 53: ['🌦️', 'drizzle'], 55: ['🌧️', 'heavy drizzle'], 56: ['🌧️', 'freezing drizzle'], 57: ['🌧️', 'freezing drizzle'],
+      61: ['🌦️', 'light rain'], 63: ['🌧️', 'rain'], 65: ['🌧️', 'heavy rain'], 66: ['🌧️', 'freezing rain'], 67: ['🌧️', 'freezing rain'],
+      71: ['🌨️', 'light snow'], 73: ['🌨️', 'snow'], 75: ['❄️', 'heavy snow'], 77: ['🌨️', 'snow grains'], 80: ['🌦️', 'showers'], 81: ['🌧️', 'showers'], 82: ['⛈️', 'violent showers'],
+      85: ['🌨️', 'snow showers'], 86: ['❄️', 'heavy snow showers'], 95: ['⛈️', 'thunderstorms'], 96: ['⛈️', 'thunderstorms with hail'], 99: ['⛈️', 'thunderstorms with hail'] };
+    const wmo = (c) => WMO[c] || ['🌡️', 'mixed'];
+    function norm32(s) {
+      s = String(s || '').toLowerCase().replace(/[’‘`]/g, "'").trim();
+      s = s.replace(/^(hey|hi|ok|okay|yo|hay)[\s,]+(whaly|whaley|wally|whale|waylee)[\s,!.]*/, '');
+      const rep = [[/\bwhat'?s\b/g, 'what is'], [/\bhow'?s\b/g, 'how is'], [/\bwhere'?s\b/g, 'where is'], [/\bwhen'?s\b/g, 'when is'], [/\bwanna\b/g, 'want to'],
+        [/\bgonna\b/g, 'going to'], [/\bgotta\b/g, 'got to'], [/\bu\b/g, 'you'], [/\bur\b/g, 'your'], [/\b(pls|plz)\b/g, 'please'],
+        [/\b(wether|weathr|wheather|whether forecast)\b/g, 'weather'], [/\b(forcast|forecst|forecat|forcaste)\b/g, 'forecast'],
+        [/\b(temprature|temperture|tempature|temp)\b/g, 'temperature'], [/\b(trafic|traffik|trafficc)\b/g, 'traffic'], [/\bspeedlimit\b/g, 'speed limit'],
+        [/\bhrs?\b/g, 'hours'], [/\bmins?\b/g, 'minutes'], [/\b(tmrw|tmr|tomorow|tommorow|tommorrow|2morrow)\b/g, 'tomorrow'], [/\btonite\b/g, 'tonight'],
+        [/\btwelve\b/g, '12'], [/\b(six)\b/g, '6'], [/\b(twenty four)\b/g, '24'], [/\b(three)\b/g, '3'], [/\b(two)\b/g, '2'], [/\bthree d\b/g, '3d'], [/\btwo d\b/g, '2d']];
+      rep.forEach((r) => { s = s.replace(r[0], r[1]); });
+      s = s.replace(/\b(um+|uh+|erm|please|could you|can you|would you|will you|i was wondering|let me know|i want to know|do you know|real quick|for me)\b/g, ' ');
+      return s.replace(/[?!.]+$/, '').replace(/\s+/g, ' ').trim();
+    }
+    R32.norm = norm32;
+
+    async function weatherAt(p, hours) {
+      const F = useF();
+      const u = WEATHER + '?latitude=' + (+p.lat).toFixed(3) + '&longitude=' + (+p.lng).toFixed(3) +
+        '&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m' +
+        '&hourly=temperature_2m,precipitation_probability,weather_code,wind_speed_10m&daily=sunrise,sunset&timezone=auto&forecast_days=3' +
+        (F ? '&temperature_unit=fahrenheit&wind_speed_unit=mph' : '');
+      const j = await fetchJson(u, null, 5000);
+      const H = j.hourly || {};
+      const times = H.time || [];
+      const nowIso = (j.current && j.current.time) || '';
+      let i0 = times.findIndex((t) => t >= nowIso.slice(0, 13)); if (i0 < 0) i0 = 0;
+      const n = clamp(hours || 12, 1, 48);
+      const rows = [];
+      for (let i = i0; i < Math.min(times.length, i0 + n); i++) {
+        const code = (H.weather_code || H.weathercode || [])[i];
+        rows.push({ t: times[i], temp: Math.round(H.temperature_2m[i]), pop: (H.precipitation_probability || [])[i] || 0, code: code, wind: Math.round((H.wind_speed_10m || [])[i] || 0) });
+      }
+      return { j: j, rows: rows, unit: F ? '°F' : '°C', wunit: F ? 'mph' : 'km/h', cur: j.current || null, daily: j.daily || null };
+    }
+    function hourLabel(iso) { const h = +String(iso).slice(11, 13); return h === 0 ? '12a' : h < 12 ? h + 'a' : h === 12 ? '12p' : (h - 12) + 'p'; }
+    function wxSummary(w, where, n) {
+      const rows = w.rows;
+      if (!rows.length) return 'I couldn’t get the forecast just now.';
+      const hi = Math.max.apply(null, rows.map((r) => r.temp)), lo = Math.min.apply(null, rows.map((r) => r.temp));
+      const wet = rows.find((r) => r.pop >= 50 || [61, 63, 65, 66, 67, 71, 73, 75, 80, 81, 82, 85, 86, 95, 96, 99].indexOf(r.code) >= 0 && r.pop >= 35);
+      const windMax = Math.max.apply(null, rows.map((r) => r.wind));
+      const cur = w.cur;
+      let s = (where ? where + ', ' : '') + 'next ' + n + ' hours: ' + (cur ? Math.round(cur.temperature_2m) + w.unit + ' now and ' + wmo(cur.weather_code)[1] + '. ' : '');
+      s += 'High ' + hi + w.unit + ', low ' + lo + w.unit + '. ';
+      s += wet ? wmo(wet.code)[1].replace(/^./, (c) => c.toUpperCase()) + ' likely from about ' + hourLabel(wet.t).replace('a', ' AM').replace('p', ' PM') + ' (' + wet.pop + '%).'
+        : 'No rain or snow expected.';
+      if (windMax >= 20) s += ' Gusty — winds up to ' + windMax + ' ' + w.wunit + '.';
+      return s;
+    }
+    function wxStrip(w) {
+      return '<div class="r32-wx">' + w.rows.map((r) => '<div class="r32-wx-h" title="' + esc(wmo(r.code)[1]) + ', ' + r.pop + '% chance of precipitation"><small>' + hourLabel(r.t) +
+        '</small><span>' + wmo(r.code)[0] + '</span><b>' + r.temp + '°</b><i style="--p:' + r.pop + '%">' + (r.pop >= 10 ? r.pop + '%' : '') + '</i></div>').join('') + '</div>';
+    }
+    function projectWx(title, html) {
+      let card = $('r32WxCard');
+      if (!card) {
+        card = el('div', { id: 'r32WxCard', role: 'dialog', 'aria-label': 'Forecast' });
+        d.body.appendChild(card);
+        card.addEventListener('click', (e) => { if (e.target.closest('[data-x]')) card.classList.remove('show'); });
+      }
+      card.innerHTML = '<div class="r32-wx-head"><b>' + esc(title) + '</b><button type="button" data-x aria-label="Close">✕</button></div>' + html;
+      card.classList.add('show');
+      clearTimeout(card._t); card._t = setTimeout(() => card.classList.remove('show'), 45000);
+    }
+    function tripFacts() {
+      if (navActive()) {
+        return { nav: true, left: ($('remainMin') || {}).textContent, mi: ($('remainMi') || {}).textContent, eta: ($('etaClock') || {}).textContent.replace(/\s+/g, ' '),
+          dest: destPlace ? String(destPlace.name || destPlace.label).split(',')[0] : null };
+      }
+      const r = allRoutes[activeRouteIndex];
+      if (!r) return null;
+      const secs = r.duration * (trafficMultiplier || 1);
+      return { nav: false, left: fmtDuration(secs), mi: toMiles(r.distance).toFixed(1), eta: fmtClock(Date.now() + secs * 1000), dest: destPlace ? String(destPlace.name || destPlace.label).split(',')[0] : null };
+    }
+    function trafficSummary() {
+      const segs = trafficSegments || [];
+      if (!TRAFFIC_KEY) return null;
+      let acc = 0, heavy = 0, mod = 0, clear = 0, firstBad = null;
+      const from = navActive() ? (navDistAlong || 0) : 0;
+      segs.forEach((s) => {
+        const len = g('seg', () => { let L = 0; for (let i = 0; i < s.coords.length - 1; i++) L += haversine({ lat: s.coords[i][0], lng: s.coords[i][1] }, { lat: s.coords[i + 1][0], lng: s.coords[i + 1][1] }); return L; }, 0);
+        const start = acc; acc += len;
+        if (acc < from) return;
+        if (s.level === 'heavy') { heavy += len; if (firstBad == null) firstBad = Math.max(0, start - from); }
+        else if (s.level === 'moderate') { mod += len; if (firstBad == null) firstBad = Math.max(0, start - from); }
+        else clear += len;
+      });
+      const tot = heavy + mod + clear;
+      if (!tot || !trafficLive) return { text: 'Live traffic is on, but no readings have come in for this route yet.' };
+      if (!heavy && !mod) return { text: 'Traffic looks clear all the way.' };
+      return { text: (heavy > mod ? 'Heavy' : 'Slow') + ' traffic starts in about ' + fmtDistance(firstBad || 0) + '. ' +
+        Math.round(heavy / tot * 100) + '% heavy, ' + Math.round(mod / tot * 100) + '% slow, the rest clear. Time left already includes it.' };
+    }
+    async function geocodeLoose(q) { return g('geo', () => geocode(q), null); }
+
+    /* Returns {text, speak?, html?, action?} or null when it's not one of these. */
+    async function brain(raw) {
+      const t = norm32(raw);
+      if (!t) return null;
+      let m;
+      /* ---- weather / forecast ---- */
+      if (/\b(weather|forecast|rain(ing|y)?|snow(ing|y)?|temperature|umbrella|how (cold|hot|warm)|degrees|sunny|cloudy|storm(s|y)?|windy|humid(ity)?|fog(gy)?|ice|icy|hail)\b/.test(t)
+          && !/\b(take me|navigate|directions to|route to)\b/.test(t)) {
+        let hours = 12;
+        if ((m = t.match(/\b(?:next|coming|following|for)\s+(\d{1,2})\s*hours?\b/)) || (m = t.match(/\b(\d{1,2})\s*hours?\b/))) hours = clamp(+m[1], 1, 48);
+        else if (/\btonight\b/.test(t)) hours = Math.max(4, 30 - new Date().getHours()) % 24 || 10;
+        else if (/\btomorrow\b/.test(t)) hours = 24 + 21 - new Date().getHours();
+        else if (/\b(now|right now|currently|outside)\b/.test(t) && !/forecast/.test(t)) hours = 3;
+        let where = null, p = null;
+        if (/\b(at (my |the )?destination|when i (get|arrive)|over there|where i'?m going)\b/.test(t) && destPlace) { p = destPlace; where = String(destPlace.name || destPlace.label).split(',')[0]; }
+        else if ((m = t.match(/\b(?:in|at|for|near|around)\s+([a-z][a-z .,'-]{2,40}?)(?:\s+(?:for|over|in|during|this|tonight|tomorrow|today|next|now|right)\b.*)?$/)) &&
+                 !/^(the next|next|the|my area|my location|here|this area|\d)/.test(m[1])) {
+          const pl = await geocodeLoose(m[1].trim());
+          if (pl) { p = pl; where = String(pl.name || pl.label || m[1]).split(',')[0]; }
+        }
+        if (!p) { p = herePos(); where = 'Here'; }
+        if (!p) return { text: 'I need your location for the forecast — tap Locate me and ask again.' };
+        try {
+          const w = await weatherAt(p, hours);
+          const sum = wxSummary(w, where, hours);
+          let extra = '';
+          if (/umbrella/.test(t)) extra = w.rows.some((r) => r.pop >= 40) ? ' Yes — bring the umbrella.' : ' You can probably leave the umbrella.';
+          if (/\b(ice|icy)\b/.test(t)) extra = w.rows.some((r) => r.temp <= (useF() ? 34 : 1) && r.pop >= 30) ? ' Freezing temperatures with precipitation — expect icy patches, especially on bridges.' : ' No icy conditions expected.';
+          const html = wxStrip(w);
+          projectWx(where + ' · next ' + hours + ' hours', html + '<div class="r32-wx-sum">' + esc(sum + extra) + '</div>');
+          return { text: sum + extra, html: html, speak: sum + extra };
+        } catch (e) { return { text: 'The weather service didn’t answer just now — try again in a moment.' }; }
+      }
+      /* ---- sunrise / sunset ---- */
+      if (/\b(sunset|sunrise|sun (set|rise|go down|come up)|get dark|gets dark|dark out|daylight)\b/.test(t)) {
+        const p = herePos(); if (!p) return null;
+        try {
+          const w = await weatherAt(p, 1);
+          const dl = w.daily; if (!dl || !dl.sunset) return null;
+          const ss = new Date(dl.sunset[0]), sr = new Date(dl.sunrise[1] || dl.sunrise[0]);
+          const s = /rise|come up/.test(t) ? 'Sunrise is at ' + sr.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '.' : 'Sunset today is at ' + ss.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '.';
+          return { text: s };
+        } catch (e) { return null; }
+      }
+      /* ---- trip status ---- */
+      if (/\b(how (much )?(longer|long|far)( (left|to go|is it|until|till))?|time left|miles left|minutes left|eta|arrival time|what time (will|do|are) (i|we) (get|arrive)|when (will|do|are|should) (i|we) (get there|arrive|be there)|are we (there|close|almost)|how many (miles|minutes)( left| to go)?|distance left)\b/.test(t)) {
+        const far = t.match(/\bhow far (?:is|to|away is)\s+(?!it\b|that\b|left\b)(.+)$/);
+        if (far) {
+          const pl = await geocodeLoose(far[1]); const here = herePos();
+          if (pl && here) {
+            const km = haversine(here, pl) / 1000, mi = km * 0.621371;
+            const name = String(pl.name || pl.label).split(',')[0];
+            return { text: name + ' is about ' + Math.round(mi) + ' miles (' + Math.round(km) + ' km) away in a straight line — roughly ' + fmtDuration(km / 62 * 3600 * 1.25) + ' by car.',
+              action: { label: 'Route there', fn: () => routeTo(pl) } };
+          }
+        }
+        const f = tripFacts();
+        if (!f) return { text: 'There’s no trip running. Tell me where you’re going and I’ll work it out.' };
+        return { text: (f.nav ? 'You have ' : 'The trip is ') + f.mi + ' miles' + (f.nav ? ' and ' + f.left + ' left' : ', about ' + f.left) + (f.dest ? ' to ' + f.dest : '') + ', arriving around ' + f.eta + '.' };
+      }
+      /* ---- next turn ---- */
+      if (/\b(next (turn|direction|instruction|step|exit|maneuver)|when do i (turn|exit|get off)|where do i (turn|go next|exit)|what is next|upcoming turn|which way)\b/.test(t)) {
+        if (!navActive()) return { text: 'Start the drive and I’ll call out every turn.' };
+        const st = navSteps[navStepIndex];
+        const dist = ($('turnDistance') || {}).textContent || '';
+        return { text: st ? 'In ' + dist + ', ' + stepSentence(st).replace(/^./, (c) => c.toLowerCase()) + '.' : 'Keep going on this road.' };
+      }
+      /* ---- speed ---- */
+      if (/\b(speed limit|how fast can i (go|drive)|limit here|what is the limit)\b/.test(t)) {
+        return { text: speedLimitMph ? 'The speed limit here is ' + speedLimitMph + ' mph.' : 'No speed limit is mapped for this road — the usual default is 25 mph in towns and 55–65 mph on highways, so watch for signs.' };
+      }
+      if (/\b(how fast am i|my speed|current speed|what speed am i)\b/.test(t)) {
+        const v = ($('speedVal') || {}).textContent || '0';
+        return { text: 'You’re doing ' + v + ' mph' + (speedLimitMph ? ' in a ' + speedLimitMph + ' zone.' : '.') };
+      }
+      /* ---- where am I ---- */
+      if (/\b(where am i|what (road|street|town|city) (am i on|am i in|is this)|my (current )?location|current location)\b/.test(t)) {
+        const p = herePos(); if (!p) return { text: 'I don’t have your position yet — tap Locate me.' };
+        const r = await g('rev', () => reverseGeocode(p.lat, p.lng), null);
+        const road = navActive() ? ($('onRoadName') || {}).textContent : '';
+        return { text: 'You’re ' + (road && road !== '—' ? 'on ' + road + ', ' : '') + 'near ' + ((r && r.label) || (p.lat.toFixed(4) + ', ' + p.lng.toFixed(4))) + '.' };
+      }
+      /* ---- traffic ---- */
+      if (/\b(traffic|jam|congestion|backed up|backup|delays?|gridlock|slow ?down)\b/.test(t)) {
+        if (/\b(turn off|hide|disable|switch off|no)\b.*traffic|traffic (off)\b/.test(t)) { setTraffic(false); return { text: 'Traffic hidden.' }; }
+        if (!TRAFFIC_KEY) { await setTraffic(true); }
+        if (!allRoutes.length) return { text: 'Live traffic is on. Plan a route and I’ll tell you what’s ahead.' };
+        if (!trafficLive) await refreshTraffic(true);
+        const s = trafficSummary();
+        return { text: (s && s.text) || 'Traffic is on — the route is coloured blue for clear, yellow for slow and orange for heavy.' };
+      }
+      /* ---- driving, dashboard, guide, lab ---- */
+      if (/\b(dashboard|driving (score|report|stats|habits|summary)|how (did|am|was) i driv|my driving|miles (today|driven|did i drive)|energy (used|consumed|usage)|fuel (used|consumed|usage)|emissions|carbon|co2)\b/.test(t)) {
+        const s = TEL.summaryText();
+        openDash(/week|7 days/.test(t) ? 'week' : 'today');
+        return { text: s };
+      }
+      if (/\b(driving tips?|tips|how (can|do|should) i (save|drive better|improve|be safer)|eco( driving)?|save (energy|fuel|gas|battery|money)|better driver|reduce (emissions|fuel|energy))\b/.test(t)) {
+        const tips = TEL.tips().slice(0, 3);
+        openDash('habits');
+        return { text: tips.map((x) => x.t).join(' ') };
+      }
+      if (/\b(driver'?s? guide|new driver|first.?time driver|night (driving|driver)|teen driver|learner|beginner|student driver)\b/.test(t)) {
+        openDash('guide');
+        return { text: 'Here’s the Driver’s Guide. Switch on New-driver or Night alerts and I’ll warn you before school zones, hospitals, stop signs and neighborhood streets.' };
+      }
+      if (/\b(simulat|test (the |my )?(navigation|nav|app|route)|test drive|demo drive|test lab|accuracy test)\b/.test(t)) {
+        openLab();
+        return { text: 'The Navigation Test Lab is open. Pick a driving style and speed, then press Start test — I’ll measure ETA accuracy, turn prompts and rerouting.' };
+      }
+      /* ---- map & app controls ---- */
+      if (/\b(photo ?3d|photorealistic|realistic 3d)\b/.test(t)) { g('view', () => R28().setView('photo')); return { text: 'Photorealistic 3D on.' }; }
+      if (/\b(3d|3 d|three dimensional|tilt the map)\b/.test(t)) { g('view', () => R28().setView('3d')); setTimeout(teslaCheck3d, 900); return { text: '3D map on.' }; }
+      if (/\b(2d|2 d|flat map|flat view)\b/.test(t)) { g('view', () => R28().setView('2d')); return { text: '2D map on.' }; }
+      if (/\bsatellite\b/.test(t)) { g('sat', () => toggleSatellite()); return { text: 'Satellite view switched.' }; }
+      if (/\b(night|dark) (mode|view|theme)\b/.test(t)) { g('theme', () => { themeMode = 'dark'; lightMode = false; Store.setGlobal('themeMode', 'dark'); applyTheme(); syncThemeButton(); }); return { text: 'Night view on.' }; }
+      if (/\b(day|light) (mode|view|theme)\b/.test(t)) { g('theme', () => { themeMode = 'light'; lightMode = true; Store.setGlobal('themeMode', 'light'); applyTheme(); syncThemeButton(); }); return { text: 'Day view on.' }; }
+      if (/\bzoom in\b|\bcloser\b/.test(t)) { g('zoom', () => { map.zoomIn(); if (map3d && map3dReady) map3d.zoomIn(); }); return { text: 'Zoomed in.' }; }
+      if (/\bzoom out\b|\bfurther out\b|\bfarther out\b/.test(t)) { g('zoom', () => { map.zoomOut(); if (map3d && map3dReady) map3d.zoomOut(); }); return { text: 'Zoomed out.' }; }
+      if (/\b(re-?cent(er|re)|cent(er|re) (the map|on me|me)|follow me|where is my car)\b/.test(t)) { g('recenter', () => recenterNow()); return { text: 'Recentered on you.' }; }
+      if (/\b(unmute|voice on|talk to me|speak again|turn (the )?voice on)\b/.test(t)) { g('voice', () => { voiceLevel = 'full'; Store.set('voiceLevel', 'full'); syncVoiceUi(); }); return { text: 'Voice guidance is on.' }; }
+      if (/\b(mute|be quiet|stop talking|silence|quiet)\b/.test(t) && !/whaly/.test(t)) { g('voice', () => { voiceLevel = 'off'; Store.set('voiceLevel', 'off'); syncVoiceUi(); }); return { text: 'Voice guidance muted. Say “unmute” to bring it back.', speak: '' }; }
+      if (/\b(turn (yourself |whaly )?off|whaly off|stop listening|go to sleep)\b/.test(t)) { setTimeout(() => setWhaly(false), 600); return { text: 'Okay — switching off. Turn me back on from the Whaly switch.' }; }
+      if (/\b(start|begin) (the )?(navigation|driving|trip|route|drive)\b|^(let'?s go|go|start)$/.test(t)) {
+        if (!allRoutes.length) return { text: 'Tell me where to first — then I’ll start the drive.' };
+        g('start', () => { hideAiDock(); enterNavMode(); });
+        return { text: 'Starting navigation. Drive safe!' };
+      }
+      if (/\b(end|stop|cancel|exit|quit) (the )?(navigation|nav|trip|route|drive|driving|directions)\b/.test(t)) {
+        if (!navActive()) return { text: 'There’s no drive running.' };
+        g('end', () => exitNavMode());
+        return { text: 'Navigation ended.' };
+      }
+      if (/\b(show|open)( me)? (my )?(trip |recent )?(history|recent trips|past trips)\b/.test(t)) {
+        const b = $('r32AiHist'); if (b && $('r32AiHistBox').hidden) b.click();
+        return { text: 'Here are your recent trips.' };
+      }
+      if (/\b(what time is it|current time|the time)\b/.test(t) && !/\b(arrive|get there)\b/.test(t)) return { text: 'It’s ' + new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '.' };
+      if (/\b(what is (the )?date|what day is (it|today)|today'?s date)\b/.test(t)) return { text: 'Today is ' + new Date().toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }) + '.' };
+      return null;
+    }
+    R32.brain = (text) => brain(text).catch(() => null);
+    R32.context = () => g('ctx', () => {
+      const f = tripFacts(), p = herePos();
+      return [
+        'local time ' + new Date().toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }),
+        p ? 'driver near ' + p.lat.toFixed(3) + ',' + p.lng.toFixed(3) : '',
+        f ? (f.nav ? 'navigating' : 'route planned') + ' to ' + (f.dest || 'a destination') + ', ' + f.mi + ' mi / ' + f.left + ' left, arrival ' + f.eta : 'no active trip',
+        speedLimitMph ? 'speed limit ' + speedLimitMph + ' mph' : ''
+      ].filter(Boolean).join('; ');
+    }, '');
+
+    /* Which prompts are a TRIP (planner) and which are a QUESTION (brain/LLM). */
+    const NAV_RE = /\b(take me|drive (me )?to|navigate|directions?( to)?|route (me )?to|go to|head(ing)? (to|over)|get me to|bring me to|let'?s go to|stop (at|for)|add (a |an )?stop|on the way|along the way|avoid (tolls|highways|ferries)|fly to|flight to|pick (up|me up)|nearest|closest|find (me )?(a |an |the |some )?(gas|fuel|charger|charging|coffee|food|restaurant|parking|hotel|hospital|restroom|bathroom|pharmacy|atm|ev)|low on (gas|fuel|battery|charge)|hungry)\b/;
+    function isGeneral(text) {
+      const t = norm32(text);
+      if (!t) return false;
+      if (NAV_RE.test(t) && !/\b(weather|forecast|traffic|how far|how long)\b/.test(t)) return false;
+      if (/\b(weather|forecast|rain|snow|temperature|umbrella|traffic|speed limit|how fast|time left|miles left|eta|next turn|where am i|sunset|sunrise|dashboard|driving (score|tips?|report)|tips|driver'?s? guide|simulat|test lab|mute|unmute|zoom|recenter|satellite|night mode|day mode|3d|2d|joke|recipe|what time|what day|date)\b/.test(t)) return true;
+      if (/^(what|who|when|why|how|is|are|am|can|could|should|do|does|did|will|would|tell|explain|define|give me|show me|say|i feel|i am|i'?m|thanks|thank you|hi|hello|hey)\b/.test(t)) return true;
+      if (/\?\s*$/.test(String(text))) return true;
+      return false;     // a bare place name or a trip sentence → plan it
+    }
+    R32.isGeneral = isGeneral;
+
+    async function brainReply(text, onDelta) {
+      const b = await R32.brain(text);
+      if (b) return b;
+      const W = window.WLWhaly;
+      if (W && W.reply) { try { return await W.reply(text, onDelta); } catch (e) { /* below */ } }
+      return { text: 'I didn’t catch that one. Try “weather for the next 12 hours”, “how long left”, or “take me to Times Square”.' };
+    }
+    R32.reply = brainReply;
+    function whalySpeak(s) {
+      if (!s) return;
+      const W = window.WLWhaly;
+      if (W && W.speak) W.speak(s); else speak(s, true);
+    }
+
+    /* The one-prompt planner answers anything; trips still go to the planner. */
+    const prevAiRun = aiRun;
+    aiRun = async function r32AiRun(text) {
+      text = String(text || '').trim();
+      if (!text || aiBusy) return;
+      if (!isGeneral(text)) return prevAiRun.apply(this, arguments);
+      aiBusy = true;
+      const go = $('aiGo'); if (go) go.disabled = true;
+      const t0 = performance.now();
+      try {
+        aiReset();
+        d.body.classList.add('r28-ai-active');
+        const box = $('aiOut');
+        box.insertAdjacentHTML('beforeend', '<div class="r32-answer"><span class="r32-ans-ico" aria-hidden="true">🐋</span><div class="r32-ans-body"><div class="r32-ans-text r32-typing">…</div></div></div>');
+        const ans = box.lastElementChild, txt = ans.querySelector('.r32-ans-text');
+        const res = await brainReply(text, (partial) => { txt.classList.remove('r32-typing'); txt.textContent = partial; });
+        txt.classList.remove('r32-typing');
+        txt.textContent = res.text || '';
+        if (res.html) ans.querySelector('.r32-ans-body').insertAdjacentHTML('beforeend', res.html);
+        if (res.action) {
+          const foot = $('aiFoot');
+          const b = el('button', { type: 'button', class: 'go' }, esc(res.action.label));
+          b.addEventListener('click', () => { g('action', () => res.action.fn()); });
+          foot.appendChild(b);
+        }
+        R32.lastLatencyMs = Math.round(performance.now() - t0);
+        ans.setAttribute('data-ms', R32.lastLatencyMs);
+        whalySpeak(res.speak != null ? res.speak : res.text);
+      } catch (e) { aiSay('warn', 'I couldn’t answer that just now.'); }
+      finally { aiBusy = false; if (go) go.disabled = false; }
+    };
+
+    /* Wake word from the Whaly module lands here: on the map it goes into
+       the prompt box (or a quiet toast while driving) instead of a modal. */
+    R32.handleWake = (cmd) => {
+      if (!whalyOn()) return true;
+      if (!isMapView()) return true;                         // the wake word is a map feature
+      cmd = String(cmd || '').trim();
+      if (navActive() || !$('aiDock')) {
+        if (!cmd) { showBubble('🐋 Listening — go ahead.'); return 'listen'; }
+        if (!isGeneral(cmd)) { g('wake plan', () => { $('aiInput').value = cmd; prevAiRun(cmd); }); showBubble('🐋 ' + cmd); return true; }
+        brainReply(cmd).then((res) => { showBubble('🐋 ' + res.text); whalySpeak(res.speak != null ? res.speak : res.text); });
+        return true;
+      }
+      showDefaultDock(true);
+      if (!cmd) { $('aiInput').placeholder = 'Listening… go ahead'; whalySpeak('Yes?'); setTimeout(() => { const i = $('aiInput'); if (i) i.placeholder = 'Hey Whaly, Take me to Times Square'; }, 9000); return 'listen'; }
+      $('aiInput').value = cmd;
+      aiRun(cmd);
+      return true;
+    };
+
+    /* ====================================================================
+       38 — 2D / 3D THAT WORKS ON A TESLA
+    ==================================================================== */
+    const IS_TESLA = /Tesla|QtCarBrowser/i.test(navigator.userAgent || '');
+    if (IS_TESLA) d.documentElement.classList.add('wl-tesla');
+    let wantTilt = false;
+    function setTilt(on) { wantTilt = !!on; d.body.classList.toggle('r32-tilt', wantTilt); }
+    function teslaCheck3d() {
+      const want = R32.want3d;
+      const view = R28().view;
+      if (want === '3d' && view === '2d') {
+        /* 3D was asked for but the engine could not start here (no WebGL, blocked
+           workers, or a lost GPU context): give a tilted 2D instead of nothing. */
+        setTilt(true);
+        g('3d btn', () => { const b = d.querySelector('#r28ViewCtl [data-v="3d"]'); if (b) b.classList.add('on', 'r32-lite'); const l = $('r28NavViewLbl'); if (l) l.textContent = '3D'; });
+        if (!R32.tiltTold) { R32.tiltTold = true; showBubble('This browser can’t run the full 3D engine, so the map is tilted in 3D-lite instead.'); }
+      } else if (view === '3d' || want === '2d') setTilt(false);
+    }
+    R32.teslaCheck3d = teslaCheck3d;
+    function wireViewWatch() {
+      [$('r28ViewCtl'), $('r28NavView')].forEach((c) => {
+        if (!c || c.dataset.r32) return;
+        c.dataset.r32 = '1';
+        c.addEventListener('click', (e) => {
+          const b = e.target.closest('[data-v]');
+          if (b) R32.want3d = b.dataset.v === 'photo' ? '3d' : b.dataset.v;
+          else setTimeout(() => { R32.want3d = R28().view === '2d' && !wantTilt ? '2d' : '3d'; }, 0);
+          setTimeout(teslaCheck3d, 700);
+        }, true);
+      });
+      if (map3d && !map3d._r32) {
+        map3d._r32 = true;
+        g('pixel ratio', () => { if ((IS_TESLA || WL_LOWPOWER) && window.devicePixelRatio > 1 && map3d.setPixelRatio) map3d.setPixelRatio(1); });
+        const cv = g('canvas', () => map3d.getCanvas(), null);
+        if (cv) {
+          cv.addEventListener('webglcontextlost', (e) => {
+            e.preventDefault();
+            R32.want3d = '3d';
+            g('lost', () => R28().setView('2d', { quiet: true }));
+            setTimeout(teslaCheck3d, 50);
+          });
+          cv.addEventListener('webglcontextrestored', () => { g('restored', () => R28().setView('3d', { quiet: true })); setTilt(false); });
+        }
+      }
+    }
+
+    /* ====================================================================
+       44 · 45 · 46 — TELEMETRY, DRIVER DASHBOARD, GUIDE
+    ==================================================================== */
+    const TEL = {
+      last: null, overS: 0, overOn: false, lastBrake: 0, lastAcc: 0, saveAt: 0, trip: null,
+      days: LS.get('days', {}),
+      prefs: LS.get('prefs', { newDriver: false, night: true, email: '', kwhPrice: 0.17, galPrice: 3.2 })
+    };
+    R32.TEL = TEL;
+    function vehicleKind() {
+      const v = g('veh', () => (R28().vehicle ? R28().vehicle() : null), null) || {};
+      const name = ((v.make || '') + ' ' + (v.model || '')).toLowerCase();
+      const ev = !!Store.get('ev', null) || /tesla|rivian|lucid|polestar|\bev\d?\b|e-tron|ioniq|bolt|leaf|mach-e|id\.?4|taycan|lyriq|ev6|ev9|hummer ev|lightning|i4|ix\b/.test(name);
+      const mass = { sedan: 1750, 'sedan-long': 2100, crossover: 2050, suv: 2400, pickup: 2600, wedge: 3000, van: 2300, hatch: 1450, coupe: 1600, moto: 260 }[v.body] || 1850;
+      const cda = { sedan: 0.52, 'sedan-long': 0.55, crossover: 0.68, suv: 0.85, pickup: 1.05, wedge: 0.95, van: 0.95, hatch: 0.6, coupe: 0.55, moto: 0.6 }[v.body] || 0.62;
+      return { ev: ev, mass: mass, cda: cda, name: (v.make ? v.make + ' ' + v.model : 'Your car') };
+    }
+    const RHO = 1.2, CRR = 0.010, G = 9.81;
+    function newDay() { return { m: 0, s: 0, idle: 0, speeding: 0, overSec: 0, hardBrake: 0, hardAccel: 0, maxMph: 0, night: 0, posJ: 0, negJ: 0, hist: new Array(9).fill(0), hours: new Array(24).fill(0), zones: 0, trips: 0 }; }
+    TEL.today = () => { const k = dayKey(); if (!TEL.days[k]) TEL.days[k] = newDay(); return TEL.days[k]; };
+    TEL.fix = function (pos) {
+      const c = pos && pos.coords; if (!c) return;
+      const t = Date.now(), p = { lat: c.latitude, lng: c.longitude };
+      const L = TEL.last;
+      const reset = (v) => { TEL.last = { t: t, p: p, v: v || 0 }; };
+      if (!L) { reset(c.speed > 0 ? c.speed : 0); return; }
+      const dt = (t - L.t) / 1000;
+      if (dt < 0.25) return;
+      if (dt > 30) { reset(0); return; }
+      const dist = haversine(L.p, p);
+      if (dist > 75 * dt) { reset(L.v); return; }            // GPS jump
+      let v = (c.speed != null && isFinite(c.speed) && c.speed >= 0) ? c.speed : dist / dt;
+      v = 0.65 * v + 0.35 * L.v;
+      const a = (v - L.v) / dt;
+      const D = TEL.today(), K = vehicleKind();
+      D.m += dist; D.s += dt; if (v < 0.6) D.idle += dt;
+      const mph = v * 2.23694;
+      D.maxMph = Math.max(D.maxMph, Math.round(mph));
+      D.hist[Math.min(8, Math.floor(mph / 10))] += dist;
+      D.hours[new Date(t).getHours()] += dist;
+      if (g('night', () => isNightNow(), false)) D.night += dist;
+      const lim = speedLimitMph;
+      if (lim && mph > lim + 5) {
+        TEL.overS += dt; D.overSec += dt;
+        if (!TEL.overOn && TEL.overS >= 4) { TEL.overOn = true; D.speeding++; if (TEL.trip) TEL.trip.speeding++; }
+      } else { TEL.overS = 0; TEL.overOn = false; }
+      if (a < -3.4 && L.v > 5 && t - TEL.lastBrake > 5000) { D.hardBrake++; TEL.lastBrake = t; if (TEL.trip) TEL.trip.brakes++; }
+      if (a > 3.0 && t - TEL.lastAcc > 5000) { D.hardAccel++; TEL.lastAcc = t; if (TEL.trip) TEL.trip.accels++; }
+      const vm = (v + L.v) / 2;
+      const P = K.mass * a * vm + 0.5 * RHO * K.cda * vm * vm * vm + CRR * K.mass * G * vm;
+      if (P >= 0) D.posJ += P * dt; else D.negJ += -P * dt;
+      if (TEL.trip) {
+        TEL.trip.m += dist;
+        if (t - TEL.trip.lastSample > 4000) { TEL.trip.lastSample = t; TEL.trip.samples.push([Math.round((t - TEL.trip.t0) / 1000), Math.round(mph), lim || null]); if (TEL.trip.samples.length > 1500) TEL.trip.samples.splice(0, 300); }
+      }
+      TEL.last = { t: t, p: p, v: v };
+      if (t - TEL.saveAt > 10000) TEL.save();
+      zoneTick(p, mph);
+    };
+    TEL.save = () => {
+      TEL.saveAt = Date.now();
+      const keys = Object.keys(TEL.days).sort();
+      while (keys.length > 60) delete TEL.days[keys.shift()];
+      LS.set('days', TEL.days);
+      if (TEL.trip) LS.set('lastTrip', TEL.trip);
+    };
+    TEL.energy = (D) => {
+      const K = vehicleKind();
+      const hours = D.s / 3600;
+      if (K.ev) {
+        const kwh = (D.posJ / 0.88 - D.negJ * 0.6 * 0.88) / 3.6e6 + hours * 0.35;      // drivetrain loss, regen, ~350 W accessories
+        const k = Math.max(0, kwh);
+        return { ev: true, kwh: k, co2: k * 0.37, cost: k * TEL.prefs.kwhPrice };
+      }
+      const fuelJ = D.posJ / 0.24 + D.idle * 0.6 / 3600 * 33.7 * 3.6e6 * 0 + 0;          // ~24 % engine+drivetrain efficiency
+      const gal = fuelJ / (33.7 * 3.6e6) + D.idle / 3600 * 0.25;                       // + ~0.25 gal/h idling
+      return { ev: false, gal: gal, co2: gal * 8.89, cost: gal * TEL.prefs.galPrice };
+    };
+    function scores(D) {
+      const mi = Math.max(0.5, toMiles(D.m));
+      const per10 = (n) => n / (mi / 10);
+      const overShare = D.s ? D.overSec / D.s : 0;
+      const safety = clamp(Math.round(100 - per10(D.speeding) * 7 - per10(D.hardBrake) * 9 - per10(D.hardAccel) * 5 - overShare * 60), 0, 100);
+      const fast = D.m ? (D.hist[7] + D.hist[8]) / D.m : 0;
+      const idle = D.s ? D.idle / D.s : 0;
+      const eco = clamp(Math.round(100 - per10(D.hardAccel) * 8 - per10(D.hardBrake) * 5 - fast * 45 - Math.max(0, idle - 0.15) * 60), 0, 100);
+      return { safety: safety, eco: eco };
+    }
+    /* What the same miles would take at or under the limit, with no hard starts. */
+    function savings(D) {
+      const K = vehicleKind();
+      const e = (v) => (0.5 * RHO * K.cda * v * v + CRR * K.mass * G);   // J per metre at steady speed v (m/s)
+      let cur = 0, better = 0;
+      D.hist.forEach((m, i) => {
+        if (!m) return;
+        const mph = i * 10 + 5, v = mph / 2.23694;
+        const cap = Math.min(mph, 65) / 2.23694;
+        cur += m * e(v); better += m * e(Math.min(v, cap) * (i >= 6 ? 0.96 : 1));
+      });
+      const accelWaste = D.hardAccel * 0.5 * K.mass * 20 * 20 * 0.35 + D.hardBrake * 0.5 * K.mass * 18 * 18 * (K.ev ? 0.25 : 0.6);
+      cur += accelWaste;
+      const pct = cur > 0 ? clamp((cur - better) / cur, 0, 0.4) : 0;
+      return { pct: pct };
+    }
+    TEL.tips = () => {
+      const D = TEL.today(); const K = vehicleKind(); const out = [];
+      const mi = toMiles(D.m);
+      if (D.speeding) out.push({ k: 'speed', t: 'You went more than 5 mph over the limit ' + D.speeding + ' time' + (D.speeding > 1 ? 's' : '') + ' today. Holding the limit is the single biggest safety win — and at highway speed every 5 mph over costs roughly 7–8 % more ' + (K.ev ? 'battery' : 'fuel') + '.' });
+      if (D.hardAccel) out.push({ k: 'accel', t: D.hardAccel + ' hard start' + (D.hardAccel > 1 ? 's' : '') + '. Roll on the pedal over 4–5 seconds from a stop — it saves energy and tyres and you lose almost no time.' });
+      if (D.hardBrake) out.push({ k: 'brake', t: D.hardBrake + ' hard brake' + (D.hardBrake > 1 ? 's' : '') + '. Look 12 seconds ahead and lift off early; ' + (K.ev ? 'regen braking recovers energy only when you slow gently.' : 'coasting to a light uses no fuel at all.') });
+      if (D.m && (D.hist[7] + D.hist[8]) / D.m > 0.15) out.push({ k: 'aero', t: 'A good share of today was above 70 mph. Air drag grows with the square of speed — 65 instead of 75 mph cuts energy use by around 15 % for a few minutes more per hour.' });
+      if (D.s && D.idle / D.s > 0.2 && !K.ev) out.push({ k: 'idle', t: 'Your engine idled for ' + Math.round(D.idle / 60) + ' minutes. Switching off when parked for more than a minute saves fuel and cuts exhaust.' });
+      if (D.night > 0.3 * D.m && mi > 3) out.push({ k: 'night', t: 'Much of today was after dark. Leave a 4-second gap, dim your dash, and use low beams when another car is within about 500 feet.' });
+      out.push({ k: 'tyres', t: 'Check tyre pressure monthly — under-inflated tyres raise rolling resistance by up to a few percent and wear unevenly.' });
+      out.push({ k: 'cargo', t: 'Remove roof boxes and racks when you don’t need them; at highway speed they can add 10–20 % to energy use.' });
+      if (!D.speeding && !D.hardAccel && !D.hardBrake && mi > 2) out.unshift({ k: 'good', t: 'Smooth, legal driving today — nicely done. Keep that rhythm.' });
+      return out;
+    };
+    TEL.summaryText = () => {
+      const D = TEL.today(); const E = TEL.energy(D); const s = scores(D);
+      const mi = toMiles(D.m);
+      if (mi < 0.1) return 'No driving logged yet today. Your dashboard fills in as you drive with navigation on.';
+      return 'Today: ' + mi.toFixed(1) + ' miles in ' + fmtDuration(D.s) + ', ' + D.speeding + ' speeding event' + (D.speeding === 1 ? '' : 's') + ', ' +
+        D.hardBrake + ' hard brake' + (D.hardBrake === 1 ? '' : 's') + '. About ' + (E.ev ? E.kwh.toFixed(1) + ' kWh' : E.gal.toFixed(2) + ' gallons') + ' used. Safety score ' + s.safety + ', eco score ' + s.eco + '.';
+    };
+
+    /* ---- zone alerts for new / night drivers ---- */
+    const ZN = { at: null, busy: false, list: [], said: new Set(), lastRes: 0, lastAny: 0 };
+    function guideActive() {
+      const P = TEL.prefs;
+      return navActive() && (P.newDriver || (P.night && g('night', () => isNightNow(), false)));
+    }
+    const ZONE_TXT = {
+      school: ['🏫', 'School zone ahead', 'Slow to the posted school-zone limit and watch for children, buses and crossing guards.'],
+      hospital: ['🏥', 'Hospital ahead', 'Keep the noise down and be ready to pull right for ambulances.'],
+      stop: ['🛑', 'Stop sign ahead', 'Come to a full stop at the line, count to three, then look left, right, left.'],
+      give_way: ['⚠️', 'Yield sign ahead', 'Slow down and give way to traffic already on the road.'],
+      crossing: ['🚸', 'Pedestrian crossing ahead', 'Ease off and yield to anyone stepping out.'],
+      traffic_signals: ['🚦', 'Traffic light ahead', 'Cover the brake; if it turns yellow and you can stop safely, stop.'],
+      residential: ['🏘️', 'Neighborhood street', 'Typical limit is 25 mph — watch for kids, pets and cars backing out.']
+    };
+    function zoneBanner(k, extra) {
+      const z = ZONE_TXT[k]; if (!z) return;
+      let b = $('r32Zone');
+      if (!b) { b = el('div', { id: 'r32Zone', role: 'status' }); d.body.appendChild(b); }
+      b.innerHTML = '<span class="r32-z-ico">' + z[0] + '</span><span><b>' + z[1] + (extra ? ' · ' + esc(extra) : '') + '</b><small>' + z[2] + '</small></span>';
+      b.classList.add('show');
+      clearTimeout(b._t); b._t = setTimeout(() => b.classList.remove('show'), 9000);
+      speak(z[1] + '. ' + z[2], true);
+      TEL.today().zones++;
+    }
+    R32.zoneBanner = zoneBanner;
+    async function zoneTick(p, mph) {
+      if (!guideActive()) return;
+      const now = Date.now();
+      if (!ZN.busy && (!ZN.at || haversine(ZN.at, p) > 900)) {
+        ZN.busy = true; ZN.at = p;
+        const la = p.lat.toFixed(5), lo = p.lng.toFixed(5);
+        const q = '[out:json][timeout:10];(node(around:1300,' + la + ',' + lo + ')[highway~"^(stop|give_way|crossing|traffic_signals)$"];' +
+          'nwr(around:1300,' + la + ',' + lo + ')[amenity~"^(school|kindergarten|hospital)$"];' +
+          'way(around:30,' + la + ',' + lo + ')[highway~"^(residential|living_street)$"];);out center tags;';
+        overpassFast(q).then((j) => {
+          ZN.list = ((j && j.elements) || []).map((x) => {
+            const tg = x.tags || {}, c = x.center || x;
+            const kind = tg.amenity === 'kindergarten' ? 'school' : (tg.amenity || (x.type === 'way' ? 'residential' : tg.highway));
+            return { id: x.type + x.id, kind: kind, lat: c.lat, lng: c.lon, name: tg.name || '' };
+          }).filter((z) => ZONE_TXT[z.kind] && z.lat != null);
+        }).catch(() => {}).then(() => { ZN.busy = false; });
+      }
+      if (now - ZN.lastAny < 7000) return;
+      /* ahead = within reach of the route still to drive, and close */
+      const ahead = (z) => {
+        if (z.kind === 'residential') return haversine(p, z) < 60;
+        const lim = z.kind === 'school' || z.kind === 'hospital' ? 230 : 160;
+        if (haversine(p, z) > lim) return false;
+        if (!navCoords || navCoords.length < 2) return true;
+        const pr = g('proj', () => projectOnRoute(navCoords, navCum, z), null);
+        if (!pr) return true;
+        const off = pr.distToRoute != null ? pr.distToRoute : 0;
+        return pr.distAlong > (navDistAlong || 0) && off < (z.kind === 'school' || z.kind === 'hospital' ? 220 : 35);
+      };
+      for (const z of ZN.list) {
+        if (ZN.said.has(z.id)) continue;
+        if (z.kind === 'traffic_signals' && !TEL.prefs.newDriver) continue;
+        if (z.kind === 'residential' && now - ZN.lastRes < 300000) continue;
+        if (!ahead(z)) continue;
+        ZN.said.add(z.id); ZN.lastAny = now;
+        if (z.kind === 'residential') ZN.lastRes = now;
+        zoneBanner(z.kind, z.name);
+        break;
+      }
+    }
+
+    /* ---- the dashboard ---- */
+    function barsSvg(data, opts) {
+      /* single-series bar chart: data [{label, v, tip}] */
+      const W = 520, H = 170, padL = 34, padB = 26, padT = 12;
+      const max = Math.max(1e-6, Math.max.apply(null, data.map((x) => x.v))) * 1.12;
+      const bw = (W - padL - 8) / data.length;
+      const ticks = [0, max / 2, max].map((v) => v);
+      let s = '<svg class="r32-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(opts.title) + '">';
+      ticks.forEach((tv) => { const y = H - padB - (tv / max) * (H - padB - padT); s += '<line x1="' + padL + '" x2="' + (W - 4) + '" y1="' + y + '" y2="' + y + '" class="r32-grid"/><text x="' + (padL - 6) + '" y="' + (y + 4) + '" class="r32-ax" text-anchor="end">' + (opts.fmt ? opts.fmt(tv) : Math.round(tv)) + '</text>'; });
+      data.forEach((x, i) => {
+        const h = (x.v / max) * (H - padB - padT), X = padL + i * bw + bw * 0.18, Y = H - padB - h, w = bw * 0.64;
+        s += '<g class="r32-bar"><rect x="' + X + '" y="' + Y + '" width="' + w + '" height="' + Math.max(0, h) + '" rx="3" fill="' + (opts.color || 'var(--r32-s1)') + '"><title>' + esc(x.tip || (x.label + ': ' + x.v)) + '</title></rect>' +
+          '<rect x="' + (padL + i * bw) + '" y="' + padT + '" width="' + bw + '" height="' + (H - padB - padT) + '" fill="transparent"><title>' + esc(x.tip || (x.label + ': ' + x.v)) + '</title></rect></g>' +
+          '<text x="' + (X + w / 2) + '" y="' + (H - 8) + '" class="r32-ax" text-anchor="middle">' + esc(x.label) + '</text>';
+      });
+      return s + '</svg>';
+    }
+    function pairSvg(data, opts) {
+      /* two series side by side: data [{label, a, b}] — a = as driven, b = smoother */
+      const W = 520, H = 180, padL = 40, padB = 26, padT = 14;
+      const max = Math.max(1e-6, Math.max.apply(null, data.map((x) => Math.max(x.a, x.b)))) * 1.15;
+      const bw = (W - padL - 8) / data.length;
+      let s = '<svg class="r32-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(opts.title) + '">';
+      [0, max / 2, max].forEach((tv) => { const y = H - padB - (tv / max) * (H - padB - padT); s += '<line x1="' + padL + '" x2="' + (W - 4) + '" y1="' + y + '" y2="' + y + '" class="r32-grid"/><text x="' + (padL - 6) + '" y="' + (y + 4) + '" class="r32-ax" text-anchor="end">' + (opts.axis || opts.fmt)(tv) + '</text>'; });
+      data.forEach((x, i) => {
+        const w = bw * 0.32, X1 = padL + i * bw + bw * 0.16, X2 = X1 + w + 2;
+        const h1 = (x.a / max) * (H - padB - padT), h2 = (x.b / max) * (H - padB - padT);
+        s += '<rect x="' + X1 + '" y="' + (H - padB - h1) + '" width="' + w + '" height="' + h1 + '" rx="3" fill="var(--r32-s1)"><title>' + esc(x.label + ' as driven: ' + opts.fmt(x.a)) + '</title></rect>' +
+          '<rect x="' + X2 + '" y="' + (H - padB - h2) + '" width="' + w + '" height="' + h2 + '" rx="3" fill="var(--r32-s2)"><title>' + esc(x.label + ' driving smoothly: ' + opts.fmt(x.b)) + '</title></rect>' +
+          '<text x="' + (X1 + w + 1) + '" y="' + (H - 8) + '" class="r32-ax" text-anchor="middle">' + esc(x.label) + '</text>';
+      });
+      return s + '</svg>';
+    }
+    function traceSvg(samples) {
+      if (!samples || samples.length < 3) return '<div class="r32-empty">Drive with navigation on and your speed trace appears here.</div>';
+      const W = 520, H = 170, padL = 34, padB = 22, padT = 12;
+      const tMax = samples[samples.length - 1][0] || 1, vMax = Math.max(40, Math.max.apply(null, samples.map((x) => Math.max(x[1], x[2] || 0)))) * 1.1;
+      const X = (t) => padL + (t / tMax) * (W - padL - 8), Y = (v) => H - padB - (v / vMax) * (H - padB - padT);
+      let s = '<svg class="r32-chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Speed over the last trip with the speed limit">';
+      [0, Math.round(vMax / 2), Math.round(vMax)].forEach((v) => { s += '<line x1="' + padL + '" x2="' + (W - 4) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" class="r32-grid"/><text x="' + (padL - 6) + '" y="' + (Y(v) + 4) + '" class="r32-ax" text-anchor="end">' + v + '</text>'; });
+      let lim = '', spd = '';
+      samples.forEach((x, i) => { spd += (i ? 'L' : 'M') + X(x[0]).toFixed(1) + ',' + Y(x[1]).toFixed(1); if (x[2]) lim += (lim ? 'L' : 'M') + X(x[0]).toFixed(1) + ',' + Y(x[2]).toFixed(1); });
+      if (lim) s += '<path d="' + lim + '" fill="none" stroke="var(--r32-s2)" stroke-width="2" stroke-dasharray="5 4"/>';
+      s += '<path d="' + spd + '" fill="none" stroke="var(--r32-s1)" stroke-width="2"/>';
+      samples.forEach((x) => { if (x[2] && x[1] > x[2] + 5) s += '<circle cx="' + X(x[0]) + '" cy="' + Y(x[1]) + '" r="4" fill="var(--r32-s2)" stroke="var(--r32-surface)" stroke-width="2"><title>' + x[1] + ' mph in a ' + x[2] + ' zone</title></circle>'; });
+      s += '<text x="' + (W - 6) + '" y="' + (H - 6) + '" class="r32-ax" text-anchor="end">minutes →</text></svg>';
+      return s;
+    }
+    function weekDays() {
+      const out = [];
+      for (let i = 6; i >= 0; i--) {
+        const dt = new Date(Date.now() - i * 86400000), k = dayKey(dt.getTime());
+        out.push({ k: k, label: dt.toLocaleDateString([], { weekday: 'short' }), D: TEL.days[k] || newDay() });
+      }
+      return out;
+    }
+    let dashTab = 'today';
+    function openDash(tab) {
+      dashTab = tab || dashTab;
+      let m = $('r32Dash');
+      if (!m) {
+        m = el('div', { id: 'r32Dash', class: 'r32-modal', role: 'dialog', 'aria-label': 'Driver dashboard' });
+        d.body.appendChild(m);
+        m.addEventListener('click', (e) => {
+          if (e.target === m || e.target.closest('[data-close]')) { m.classList.remove('show'); return; }
+          const tb = e.target.closest('[data-tab]'); if (tb) { dashTab = tb.dataset.tab; paintDash(); return; }
+          if (e.target.closest('[data-email]')) emailReport();
+          if (e.target.closest('[data-csv]')) downloadCsv();
+        });
+        m.addEventListener('change', (e) => {
+          const c = e.target;
+          if (c.dataset.pref) { TEL.prefs[c.dataset.pref] = c.type === 'checkbox' ? c.checked : (c.type === 'number' ? +c.value : c.value); LS.set('prefs', TEL.prefs); if (c.type === 'checkbox') showBubble(c.dataset.pref === 'newDriver' ? (c.checked ? 'New-driver alerts on.' : 'New-driver alerts off.') : (c.checked ? 'Night-driving alerts on.' : 'Night-driving alerts off.')); paintDash(); }
+        });
+      }
+      paintDash();
+      m.classList.add('show');
+    }
+    R32.openDash = openDash;
+    function kpi(v, l, sub) { return '<div class="r32-kpi"><b>' + v + '</b><span>' + l + '</span>' + (sub ? '<small>' + sub + '</small>' : '') + '</div>'; }
+    function paintDash() {
+      const m = $('r32Dash'); if (!m) return;
+      const K = vehicleKind(), D = TEL.today(), E = TEL.energy(D), S = scores(D), mi = toMiles(D.m);
+      const tabs = [['today', 'Today'], ['week', 'This week'], ['habits', 'Habits & savings'], ['guide', 'Driver’s Guide']];
+      let body = '';
+      if (dashTab === 'today') {
+        body = '<div class="r32-kpis">' +
+          kpi(mi.toFixed(1), 'miles today', fmtDuration(D.s) + ' driving') +
+          kpi(String(D.speeding), 'speeding events', '5+ mph over for 4 s+') +
+          kpi(String(D.hardBrake + D.hardAccel), 'hard brakes / starts', D.hardBrake + ' brakes · ' + D.hardAccel + ' starts') +
+          kpi(E.ev ? E.kwh.toFixed(1) + ' kWh' : E.gal.toFixed(2) + ' gal', E.ev ? 'EV energy used' : 'fuel used', '≈ $' + E.cost.toFixed(2) + ' · ' + E.co2.toFixed(1) + ' kg CO₂') +
+          kpi(String(S.safety), 'safety score', 'out of 100') + kpi(String(S.eco), 'eco score', 'out of 100') + '</div>' +
+          '<h4>Your last trip — speed vs. the limit</h4>' + traceSvg((LS.get('lastTrip', null) || TEL.trip || {}).samples) +
+          '<div class="r32-legend"><span><i style="background:var(--r32-s1)"></i>Your speed (mph)</span><span><i class="dash" style="border-color:var(--r32-s2)"></i>Speed limit</span><span><i class="dot" style="background:var(--r32-s2)"></i>Over by 5+ mph</span></div>' +
+          '<p class="r32-note">Energy is estimated from speed, acceleration and the ' + esc(K.name) + '’s size and shape (' + (K.ev ? 'EV' : 'gas') + '). Change your car under My car.</p>';
+      } else if (dashTab === 'week') {
+        const wk = weekDays();
+        const fmtE = (D2) => { const e = TEL.energy(D2); return e.ev ? e.kwh : e.gal; };
+        const unit = E.ev ? 'kWh' : 'gal';
+        body = '<h4>Miles per day</h4>' + barsSvg(wk.map((x) => ({ label: x.label, v: toMiles(x.D.m), tip: x.label + ': ' + toMiles(x.D.m).toFixed(1) + ' mi, ' + x.D.speeding + ' speeding, ' + x.D.hardBrake + ' hard brakes' })), { title: 'Miles per day, last 7 days', fmt: (v) => v.toFixed(0) }) +
+          '<h4>Speeding events per day</h4>' + barsSvg(wk.map((x) => ({ label: x.label, v: x.D.speeding, tip: x.label + ': ' + x.D.speeding + ' speeding events' })), { title: 'Speeding events per day', fmt: (v) => v.toFixed(0), color: 'var(--r32-s2)' }) +
+          '<table class="r32-table"><thead><tr><th>Day</th><th>Miles</th><th>Speeding</th><th>Hard brakes</th><th>' + unit + '</th></tr></thead><tbody>' +
+          wk.map((x) => '<tr><td>' + x.label + '</td><td>' + toMiles(x.D.m).toFixed(1) + '</td><td>' + x.D.speeding + '</td><td>' + x.D.hardBrake + '</td><td>' + fmtE(x.D).toFixed(E.ev ? 1 : 2) + '</td></tr>').join('') + '</tbody></table>';
+      } else if (dashTab === 'habits') {
+        const wk = weekDays();
+        const sv = savings(D);
+        const unit = E.ev ? 'kWh' : 'gal';
+        const per = (D2) => { const e = TEL.energy(D2); return e.ev ? e.kwh : e.gal; };
+        const weekMi = wk.reduce((a, x) => a + toMiles(x.D.m), 0);
+        const weekE = wk.reduce((a, x) => a + per(x.D), 0);
+        const yearSave = weekE * savings(wk.reduce((acc, x) => { acc.hist = acc.hist.map((v, i) => v + x.D.hist[i]); acc.hardAccel += x.D.hardAccel; acc.hardBrake += x.D.hardBrake; return acc; }, newDay())).pct * 52;
+        const price = E.ev ? TEL.prefs.kwhPrice : TEL.prefs.galPrice;
+        const hist = D.hist.map((m, i) => ({ label: i === 8 ? '80+' : (i * 10) + '–' + (i * 10 + 9), v: toMiles(m), tip: (i * 10) + (i === 8 ? '+' : '–' + (i * 10 + 9)) + ' mph: ' + toMiles(m).toFixed(1) + ' mi' }));
+        body = '<div class="r32-kpis">' + kpi(Math.round(sv.pct * 100) + '%', 'less energy', 'driving at the limit, no hard starts') +
+          kpi((E.ev ? yearSave.toFixed(0) : yearSave.toFixed(1)) + ' ' + unit, 'saved per year', 'at this week’s mileage (' + weekMi.toFixed(0) + ' mi)') +
+          kpi('$' + (yearSave * price).toFixed(0), 'saved per year', (yearSave * (E.ev ? 0.37 : 8.89)).toFixed(0) + ' kg less CO₂') + '</div>' +
+          '<h4>How you drove — miles at each speed today</h4>' + barsSvg(hist, { title: 'Miles driven at each speed band today', fmt: (v) => v.toFixed(1) }) +
+          '<h4>Energy each day (' + unit + '): as driven vs. driving smoothly</h4>' +
+          pairSvg(wk.map((x) => { const a = per(x.D); return { label: x.label, a: a, b: a * (1 - savings(x.D).pct) }; }), { title: 'Energy per day as driven versus smooth driving', fmt: (v) => v.toFixed(E.ev ? 1 : 2) + ' ' + unit, axis: (v) => v.toFixed(E.ev ? 0 : 1) }) +
+          '<div class="r32-legend"><span><i style="background:var(--r32-s1)"></i>As driven</span><span><i style="background:var(--r32-s2)"></i>Smooth &amp; at the limit</span></div>' +
+          '<h4>Suggestions</h4><ul class="r32-tips">' + TEL.tips().map((x) => '<li>' + esc(x.t) + '</li>').join('') + '</ul>' +
+          '<div class="r32-prices"><label>Electricity $/kWh <input type="number" step="0.01" min="0" data-pref="kwhPrice" value="' + TEL.prefs.kwhPrice + '"></label><label>Gas $/gal <input type="number" step="0.05" min="0" data-pref="galPrice" value="' + TEL.prefs.galPrice + '"></label></div>';
+      } else {
+        body = '<div class="r32-toggles"><label class="r32-switch"><input type="checkbox" data-pref="newDriver"' + (TEL.prefs.newDriver ? ' checked' : '') + '><span></span>New-driver alerts <small>school zones, hospitals, stop signs, crossings, lights, neighborhoods</small></label>' +
+          '<label class="r32-switch"><input type="checkbox" data-pref="night"' + (TEL.prefs.night ? ' checked' : '') + '><span></span>Night-driving alerts <small>the same warnings automatically after sunset</small></label></div>' +
+          GUIDE.map((s) => '<details class="r32-guide"' + (s.open ? ' open' : '') + '><summary>' + s.i + ' ' + esc(s.h) + '</summary><ul>' + s.p.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul></details>').join('');
+      }
+      const em = TEL.prefs.email || g('acct', () => { const u = window.WLAuth && window.WLAuth.current && window.WLAuth.current(); return (u && u.email) || ''; }, '');
+      m.innerHTML = '<div class="r32-modal-in"><div class="r32-modal-head"><b>📊 Driver dashboard</b><span class="r32-sp"></span><button type="button" data-close aria-label="Close">✕</button></div>' +
+        '<div class="r32-tabs">' + tabs.map((x) => '<button type="button" data-tab="' + x[0] + '"' + (x[0] === dashTab ? ' class="on"' : '') + '>' + x[1] + '</button>').join('') + '</div>' +
+        '<div class="r32-modal-body">' + body + '</div>' +
+        '<div class="r32-modal-foot"><input type="email" data-pref="email" placeholder="Driver’s email" value="' + esc(em) + '"><button type="button" class="go" data-email>✉️ Email this report</button><button type="button" data-csv>⬇ Download CSV</button></div></div>';
+    }
+    function reportText() {
+      const wk = weekDays(); const D = TEL.today(); const E = TEL.energy(D); const S = scores(D);
+      const lines = ['WayLynQ driving report — ' + new Date().toLocaleDateString(), '', 'TODAY', TEL.summaryText(), '',
+        'LAST 7 DAYS', ...wk.map((x) => { const e = TEL.energy(x.D); return x.label + ': ' + toMiles(x.D.m).toFixed(1) + ' mi, ' + x.D.speeding + ' speeding, ' + x.D.hardBrake + ' hard brakes, ' + (e.ev ? e.kwh.toFixed(1) + ' kWh' : e.gal.toFixed(2) + ' gal'); }),
+        '', 'SUGGESTIONS', ...TEL.tips().slice(0, 4).map((x) => '• ' + x.t), '', 'Safety ' + S.safety + '/100 · Eco ' + S.eco + '/100 · ' + (E.ev ? 'EV' : 'gas') + ' estimates.'];
+      return lines.join('\n');
+    }
+    function emailReport() {
+      const to = (TEL.prefs.email || '').trim();
+      const url = 'mailto:' + encodeURIComponent(to) + '?subject=' + encodeURIComponent('Your WayLynQ driving report') + '&body=' + encodeURIComponent(reportText());
+      if (window.WAYLYN_REPORT_ENDPOINT && to) {
+        fetch(window.WAYLYN_REPORT_ENDPOINT, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: to, text: reportText(), days: TEL.days }) })
+          .then((r) => showBubble(r.ok ? 'Report emailed to ' + to + '.' : 'The report server refused it — opening your mail app instead.') || (!r.ok && (location.href = url)))
+          .catch(() => { location.href = url; });
+        return;
+      }
+      location.href = url;
+    }
+    function downloadCsv() {
+      const rows = [['date', 'miles', 'drive_minutes', 'speeding_events', 'hard_brakes', 'hard_starts', 'max_mph', 'kwh_or_gal', 'co2_kg']];
+      Object.keys(TEL.days).sort().forEach((k) => { const D = TEL.days[k], E = TEL.energy(D); rows.push([k, toMiles(D.m).toFixed(2), (D.s / 60).toFixed(1), D.speeding, D.hardBrake, D.hardAccel, D.maxMph, (E.ev ? E.kwh : E.gal).toFixed(2), E.co2.toFixed(2)]); });
+      const a = el('a', { href: URL.createObjectURL(new Blob([rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' })), download: 'waylynq-driving.csv' });
+      d.body.appendChild(a); a.click(); a.remove();
+    }
+    const GUIDE = [
+      { i: '🧭', h: 'Before you drive', open: true, p: ['Adjust seat and mirrors so you can see the edge of your car in each side mirror.', 'Set the destination and music before moving — Whaly can do it by voice.', 'Phone down and out of reach; let WayLynQ read the turns out loud.'] },
+      { i: '🏫', h: 'School zones', p: ['Obey the posted school-zone limit whenever lights flash or children are present — often 15–25 mph.', 'Never pass a school bus with its stop arm out, in either direction unless a median separates you.', 'Expect kids to appear between parked cars.'] },
+      { i: '🏥', h: 'Hospital zones', p: ['Keep the horn and music down.', 'When you hear a siren, pull to the right and stop until it passes.', 'Watch for vehicles turning into emergency entrances.'] },
+      { i: '🛑', h: 'Stop signs & lights', p: ['Stop fully behind the white line — a rolling stop is a ticket and a crash risk.', 'At a four-way stop, the first to stop goes first; if two arrive together, the car on the right goes.', 'Yellow means stop if you safely can; don’t speed up for it.'] },
+      { i: '🏘️', h: 'Neighborhoods', p: ['Assume 25 mph unless posted.', 'Watch driveways for reversing cars and give cyclists at least 3 feet.', 'Slow down near parks and playgrounds.'] },
+      { i: '🛣️', h: 'Highways', p: ['Match the speed of traffic on the on-ramp before you merge, and signal early.', 'Keep right except to pass.', 'Leave a 3-second gap — 4+ in rain or at night.'] },
+      { i: '🌙', h: 'Night driving', p: ['Low beams when another car is within about 500 ft ahead or approaching.', 'Look toward the right edge of the road to avoid oncoming glare.', 'Feeling drowsy? Pull over somewhere safe — Whaly can find a rest stop.'] },
+      { i: '🌧️', h: 'Bad weather', p: ['Slow down on wet roads; bridges freeze first.', 'Headlights on whenever wipers are on.', 'Brake gently and early; avoid cruise control on slick roads.'] }
+    ];
+
+    /* ---- driving sessions ---- */
+    const prevEnterNav = enterNavMode;
+    enterNavMode = function r32EnterNavMode() {
+      const out = prevEnterNav.apply(this, arguments);
+      g('trip start', () => {
+        if (!navActive()) return;
+        r32EtaPrev = null;
+        TEL.trip = { t0: Date.now(), m: 0, samples: [], speeding: 0, brakes: 0, accels: 0, lastSample: 0, dest: destPlace ? (destPlace.name || destPlace.label) : '' };
+        TEL.today().trips++;
+        ZN.said = new Set(); ZN.at = null;
+        aheadAt = 0; farAt = 0;
+        setTimeout(() => aheadTraffic(true), 1500);
+        setTimeout(() => { endButton(); laneTick(); teslaCheck3d(); }, 300);
+        if (TEL.prefs.night && g('night', () => isNightNow(), false)) setTimeout(() => speak('Night drive. Keep a 4-second gap, use low beams around other cars, and take a break if you feel tired.', true), 4000);
+      });
+      return out;
+    };
+    const prevExitNav = exitNavMode;
+    exitNavMode = function r32ExitNavMode() {
+      if (LAB.on) g('lab end', () => labStop('navigation ended'));
+      const out = prevExitNav.apply(this, arguments);
+      g('trip end', () => { TEL.save(); if (TEL.trip) LS.set('lastTrip', TEL.trip); setTilt(false); const lb = $('r32Lanes'); if (lb) lb.hidden = true; });
+      setTimeout(() => showDefaultDock(false), 600);
+      return out;
+    };
+    const prevOnFix = onNavPosition;
+    onNavPosition = function r32OnNavPosition(pos) {
+      const out = prevOnFix.apply(this, arguments);
+      g('telemetry', () => TEL.fix(pos));
+      if (LAB.on) g('lab', () => LAB.observe());
+      return out;
+    };
+    const prevSpeak = speak;
+    speak = function r32Speak(text, isAlert, queue) {
+      if (LAB.on) g('lab speak', () => LAB.heard(text));
+      return prevSpeak.apply(this, arguments);
+    };
+
+    /* ====================================================================
+       23 — NAVIGATION TEST LAB
+       A deterministic simulated drive (seeded), so the TRUE arrival time is
+       known before the drive starts. The app is fed fixes through the same
+       handler as real GPS, and a simulated clock runs at the playback speed,
+       so ETA, pace, rerouting and voice all behave as on a real drive.
+    ==================================================================== */
+    const LAB = { on: false, timer: 0, realNow: Date.now.bind(Date), off: 0, log: [], prompts: [], samples: [] };
+    R32.LAB = LAB;
+    function rng(seed) { let s = seed >>> 0 || 1; return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+    function gauss(r) { return Math.sqrt(-2 * Math.log(Math.max(1e-9, r()))) * Math.cos(2 * Math.PI * r()); }
+    function buildTrajectory(opt) {
+      const src = navCoords.map((c) => ({ lat: c[0], lng: c[1] }));
+      const cum = navCum && navCum.length === src.length ? navCum.slice() : cumulative(navCoords);
+      const total = cum[cum.length - 1];
+      const r = rng(opt.seed);
+      const style = { calm: [0.93, 1.4, 2.0, 0], normal: [1.0, 2.2, 3.0, 0], aggressive: [1.16, 3.6, 4.8, 3] }[opt.style] || [1, 2.2, 3, 0];
+      const vPlan = (dd) => {
+        const a = Math.max(0, dd - 400), b = Math.min(total, dd + 400);
+        const t = plannedDurationAt(b) - plannedDurationAt(a);
+        return t > 0 ? clamp((b - a) / t, 3, 36) : 13;
+      };
+      const turns = (navStepStart || []).slice(1).map((s, i) => ({ at: s, step: navSteps[i + 1] })).filter((x) => x.at > 30 && x.at < total - 10);
+      const lights = {};
+      turns.forEach((tn, i) => {
+        const ty = tn.step && tn.step.maneuver && tn.step.maneuver.type;
+        const urban = vPlan(tn.at) < 17;
+        if (opt.profile !== 'steady' && urban && /turn|end of road|continue|new name/.test(ty || '') && r() < (opt.profile === 'rush' ? 0.6 : 0.35)) lights[i] = 12 + r() * (opt.profile === 'rush' ? 50 : 30);
+      });
+      const flowNow = (liveFlow && liveFlow.length) ? (x) => { let b = null, bd = Infinity; for (const f of liveFlow) { const q = Math.abs(f.at - x); if (q < bd) { bd = q; b = f; } } return bd < 6000 ? b : null; } : null;
+      const out = [];
+      let t = 0, dd = 0, v = 0, wait = 0, ti = 0, jamPhase = r() * 6.28;
+      const dt = 0.5;
+      while (dd < total && t < 6 * 3600) {
+        while (ti < turns.length && turns[ti].at < dd - 5) ti++;
+        let target = opt.profile === 'steady' ? 18 : vPlan(dd) * style[0] + (vPlan(dd) > 22 ? style[3] : 0);
+        if (opt.profile === 'rush') target *= 0.45 + 0.35 * (0.5 + 0.5 * Math.sin(jamPhase + dd / 700));
+        if (opt.traffic && flowNow) { const f = flowNow(dd); if (f) target *= clamp(f.ratio, 0.2, 1); }   // the simulated world has the traffic the feed reports
+        if (opt.jam && dd > total * 0.5 && dd < total * 0.62) target = Math.min(target, 3.5);
+        const nt = turns[ti];
+        if (nt && opt.profile !== 'steady') {
+          const toT = nt.at - dd;
+          if (toT >= 0 && toT < 120) target = Math.min(target, 7 + toT * 0.12);
+          if (lights[ti] && toT >= 0 && toT < 6 && wait === 0) { wait = lights[ti]; lights[ti] = 0; }
+        }
+        if (wait > 0) { target = 0; wait = Math.max(0, wait - dt); }
+        const acc = target > v ? Math.min(style[1], (target - v) / dt) : -Math.min(style[2], (v - target) / dt);
+        v = Math.max(0, v + acc * dt);
+        if (wait === 0 && v < 0.5 && target > 0) v = 0.5;
+        dd = Math.min(total, dd + v * dt); t += dt;
+        out.push([t, dd, v]);
+      }
+      return { pts: out, src: src, cum: cum, total: total, T: t };
+    }
+    function posAt(tr, dd) {
+      let lo = 0, hi = tr.cum.length - 1;
+      while (lo < hi - 1) { const mid = (lo + hi) >> 1; if (tr.cum[mid] <= dd) lo = mid; else hi = mid; }
+      const a = tr.src[lo], b = tr.src[hi] || a, L = Math.max(1e-6, tr.cum[hi] - tr.cum[lo]), f = clamp((dd - tr.cum[lo]) / L, 0, 1);
+      return { lat: a.lat + (b.lat - a.lat) * f, lng: a.lng + (b.lng - a.lng) * f, hdg: bearing(a, b) };
+    }
+    function labOpts() {
+      const q = (s) => { const x = d.querySelector('#r32Lab [name="' + s + '"]'); return x ? (x.type === 'checkbox' ? x.checked : x.value) : null; };
+      return { profile: q('profile') || 'realistic', style: q('style') || 'normal', speed: +(q('speed') || 4), noise: +(q('noise') || 5), drop: !!q('drop'), offroute: !!q('offroute'), jam: !!q('jam'), traffic: q('traffic') == null ? true : !!q('traffic'), seed: +(q('seed') || 7) || 7 };
+    }
+    async function labStart(gpx) {
+      if (LAB.on) labStop('stopped');
+      if (!allRoutes.length && !gpx) { labStatus('Plan a route first (type a destination in the Whaly box), then start the test.'); return; }
+      const opt = labOpts();
+      g('stop old sim', () => stopDriveSim());
+      if (!navActive()) { if (gpx) await gpxRoute(gpx); enterNavMode(); await sleep(900); }
+      if (!navActive()) { labStatus('Navigation did not start — plan a route first.'); return; }
+      stopNavWatch();
+      navFollow = true;
+      const tr = gpx ? gpxTrajectory(gpx) : buildTrajectory(opt);
+      if (!tr || !tr.pts.length) { labStatus('That route is too short to test.'); return; }
+      Object.assign(LAB, { on: true, opt: opt, tr: tr, i: 0, simT: 0, off: 0, prompts: [], samples: [], reroutes: [], coordsRef: navCoords, devStart: null, devEnd: null, lastFeed: -1, alongErr: [], startPred: null, gpx: !!gpx });
+      const r = rng(opt.seed + 99);
+      LAB.rand = r;
+      if (opt.offroute) { LAB.devAt = tr.total * 0.35; LAB.devLen = 30; }
+      Date.now = () => LAB.realNow() + LAB.off;
+      const TICK = 250;
+      LAB.timer = setInterval(() => {
+        const step = TICK / 1000 * opt.speed;
+        LAB.simT += step; LAB.off += TICK * (opt.speed - 1);
+        const P = tr.pts;
+        while (LAB.i < P.length - 1 && P[LAB.i][0] < LAB.simT) LAB.i++;
+        const cur = P[LAB.i];
+        if (Math.floor(LAB.simT) === LAB.lastFeed) return;          // one fix per simulated second
+        LAB.lastFeed = Math.floor(LAB.simT);
+        let pos = cur.pos || posAt(tr, cur[1]);
+        let lat = pos.lat, lng = pos.lng;
+        /* off-route test: drift sideways 150 m, then come back */
+        if (LAB.devAt && cur[1] > LAB.devAt && (LAB.devStart == null || LAB.simT - LAB.devStart < LAB.devLen)) {
+          if (LAB.devStart == null) LAB.devStart = LAB.simT;
+          const k = Math.sin(Math.PI * (LAB.simT - LAB.devStart) / LAB.devLen) * 150;
+          const br = (pos.hdg + 90) * Math.PI / 180;
+          lat += (k * Math.cos(br)) / 111320; lng += (k * Math.sin(br)) / (111320 * Math.cos(lat * Math.PI / 180));
+        }
+        if (opt.noise > 0) { lat += gauss(r) * opt.noise / 111320; lng += gauss(r) * opt.noise / (111320 * Math.cos(lat * Math.PI / 180)); }
+        if (opt.drop && r() < 0.06) return;                           // GPS dropout
+        try { onNavPosition({ coords: { latitude: lat, longitude: lng, speed: cur[2], heading: pos.hdg, accuracy: Math.max(4, opt.noise) }, timestamp: Date.now() }); } catch (e) {}
+        if (LAB.i >= P.length - 1) { setTimeout(() => labStop('arrived'), 1500); clearInterval(LAB.timer); }
+      }, TICK);
+      labStatus('Test running…');
+      paintLab();
+    }
+    LAB.observe = () => {
+      const tr = LAB.tr, cur = tr.pts[LAB.i];
+      if (!cur) return;
+      if (LAB.startPred == null && navRemainDur) LAB.startPred = navRemainDur;
+      if (navCoords !== LAB.coordsRef) {
+        LAB.coordsRef = navCoords;
+        LAB.reroutes.push({ t: LAB.simT, afterDev: LAB.devStart != null ? +(LAB.simT - LAB.devStart).toFixed(1) : null });
+      }
+      /* distance LEFT is comparable even after a reroute changes the route's starting point */
+      if (!LAB.gpx && !(LAB.devStart != null && LAB.simT - LAB.devStart < LAB.devLen + 20)) LAB.alongErr.push(Math.abs(Math.max(0, (navTotalDist || 0) - (navDistAlong || 0)) - Math.max(0, tr.total - cur[1])));
+      const last = LAB.samples[LAB.samples.length - 1];
+      if (!last || LAB.simT - last.t >= 10) {
+        LAB.samples.push({ t: Math.round(LAB.simT), d: Math.round(cur[1]), pred: Math.round(navRemainDur || 0), truth: Math.round(tr.T - LAB.simT), shown: ($('remainMin') || {}).textContent || '' });
+        paintLabLive();
+      }
+    };
+    LAB.heard = (text) => { if (!LAB.on || !LAB.tr) return; const cur = LAB.tr.pts[LAB.i]; LAB.prompts.push({ t: Math.round(LAB.simT), d: cur ? cur[1] : 0, text: String(text).slice(0, 140) }); };
+    function labStop(why) {
+      clearInterval(LAB.timer);
+      Date.now = LAB.realNow;
+      if (!LAB.on) return;
+      LAB.on = false;
+      LAB.result = labScore(why);
+      g('resume gps', () => { if (navActive()) startNavWatch(); });
+      paintLab();
+    }
+    R32.labStop = labStop;
+    function labScore(why) {
+      const S = LAB.samples, tr = LAB.tr;
+      const errs = S.filter((x) => x.truth > 60).map((x) => (x.pred - x.truth) / x.truth);
+      const mae = errs.length ? errs.reduce((a, b) => a + Math.abs(b), 0) / errs.length : null;
+      const startErr = LAB.startPred != null ? (LAB.startPred - tr.T) / tr.T : null;
+      const along = LAB.alongErr.length ? LAB.alongErr.reduce((a, b) => a + b, 0) / LAB.alongErr.length : null;
+      /* turn prompts: for every maneuver, the earliest prompt in the 2 km before it */
+      const man = (navStepStart || []).slice(1).filter((x) => x > 50 && x < tr.total - 20);
+      const leads = man.map((at) => { const p = LAB.prompts.filter((x) => x.d <= at && at - x.d < 2000); return p.length ? at - p[0].d : null; });
+      const heard = leads.filter((x) => x != null);
+      const reroute = LAB.reroutes.find((x) => x.afterDev != null);
+      return {
+        why: why, simMinutes: (LAB.simT / 60), truthMin: tr.T / 60, startErr: startErr, mae: mae, along: along,
+        turns: man.length, turnsPrompted: heard.length, avgLead: heard.length ? heard.reduce((a, b) => a + b, 0) / heard.length : null,
+        reroutes: LAB.reroutes.length, rerouteAfter: reroute ? reroute.afterDev : null, offroute: !!LAB.devAt,
+        grade: (() => {
+          let sc = 100;
+          if (mae != null) sc -= Math.min(40, mae * 200);
+          if (along != null) sc -= Math.min(20, along / 5);
+          if (man.length) sc -= (1 - heard.length / man.length) * 30;
+          if (LAB.devAt && !reroute) sc -= 10;
+          return clamp(Math.round(sc), 0, 100);
+        })()
+      };
+    }
+    function pct(x) { return x == null ? '—' : (x > 0 ? '+' : '') + (x * 100).toFixed(1) + '%'; }
+    function labStatus(s) { const x = $('r32LabStatus'); if (x) x.textContent = s; }
+    function paintLabLive() {
+      const box = $('r32LabLive'); if (!box || !LAB.tr) return;
+      const s = LAB.samples[LAB.samples.length - 1]; if (!s) return;
+      const err = s.truth > 0 ? (s.pred - s.truth) / s.truth : 0;
+      box.innerHTML = '<div class="r32-lab-kpis">' +
+        kpi(fmtDuration(s.pred), 'app says left', s.shown) + kpi(fmtDuration(s.truth), 'true time left', 'from the simulated drive') +
+        kpi(pct(err), 'ETA error now', err > 0 ? 'app is pessimistic' : 'app is optimistic') +
+        kpi(LAB.prompts.length + '', 'voice prompts', LAB.reroutes.length + ' reroute(s)') + '</div>' +
+        '<div class="r32-lab-bar"><i style="width:' + clamp(s.d / LAB.tr.total * 100, 0, 100).toFixed(1) + '%"></i></div>';
+    }
+    function paintLab() {
+      const m = $('r32Lab'); if (!m) return;
+      const run = LAB.on;
+      const R = LAB.result;
+      $('r32LabGo').textContent = run ? '⏹ Stop test' : '▶ Start test';
+      const res = $('r32LabRes');
+      if (!run && R) {
+        res.innerHTML = '<h4>Result · ' + R.grade + '/100</h4><table class="r32-table"><tbody>' +
+          '<tr><td>True drive time</td><td>' + fmtDuration(R.truthMin * 60) + '</td></tr>' +
+          '<tr><td>ETA error at start</td><td>' + pct(R.startErr) + '</td></tr>' +
+          '<tr><td>Average ETA error during the drive</td><td>' + (R.mae == null ? '—' : (R.mae * 100).toFixed(1) + '%') + '</td></tr>' +
+          '<tr><td>Distance-left error (map matching)</td><td>' + (R.along == null ? '—' : Math.round(R.along) + ' m') + '</td></tr>' +
+          '<tr><td>Turns with a voice prompt</td><td>' + R.turnsPrompted + ' of ' + R.turns + (R.avgLead ? ' · first prompt ' + fmtDistance(R.avgLead) + ' ahead on average' : '') + '</td></tr>' +
+          (R.offroute ? '<tr><td>Off-route detected</td><td>' + (R.rerouteAfter != null ? 'yes, reroute after ' + R.rerouteAfter + ' s' : 'no reroute seen') + '</td></tr>' : '') +
+          '<tr><td>Ended</td><td>' + esc(R.why) + '</td></tr></tbody></table>' +
+          '<div class="r32-lab-acts"><button type="button" data-labcsv>⬇ Samples (CSV)</button><button type="button" data-labjson>⬇ Full log (JSON)</button></div>';
+      } else if (run) res.innerHTML = '';
+    }
+    function openLab() {
+      let m = $('r32Lab');
+      if (!m) {
+        m = el('aside', { id: 'r32Lab', role: 'dialog', 'aria-label': 'Navigation Test Lab' });
+        m.innerHTML = '<div class="r32-modal-head"><b>🧪 Navigation Test Lab</b><span class="r32-sp"></span><button type="button" data-close aria-label="Close">✕</button></div>' +
+          '<div class="r32-lab-body"><p class="r32-note">Drives the planned route with a simulated car and scores the app against the known truth: ETA accuracy, position on the route, turn prompts and rerouting.</p>' +
+          '<div class="r32-lab-grid">' +
+          '<label>Traffic profile<select name="profile"><option value="realistic">Realistic (road speeds, turns, lights)</option><option value="rush">Rush hour (stop-and-go)</option><option value="steady">Steady 40 mph</option></select></label>' +
+          '<label>Driver<select name="style"><option value="normal">Normal</option><option value="calm">Calm</option><option value="aggressive">Aggressive (speeding, hard brakes)</option></select></label>' +
+          '<label>Playback<select name="speed"><option value="1">1× real time</option><option value="4" selected>4×</option><option value="10">10×</option><option value="20">20×</option></select></label>' +
+          '<label>GPS accuracy<select name="noise"><option value="0">Perfect</option><option value="5" selected>Good (±5 m)</option><option value="15">City (±15 m)</option><option value="30">Poor (±30 m)</option></select></label>' +
+          '<label class="r32-chk"><input type="checkbox" name="offroute"> Missed-turn test (drift 150 m off route)</label>' +
+          '<label class="r32-chk"><input type="checkbox" name="drop"> GPS dropouts (tunnels)</label>' +
+          '<label class="r32-chk"><input type="checkbox" name="traffic" checked> Use today’s live traffic in the simulation</label>' +
+          '<label class="r32-chk"><input type="checkbox" name="jam"> Surprise jam halfway (tests how fast the ETA reacts)</label>' +
+          '<label>Seed<input name="seed" type="number" value="7" min="1"></label></div>' +
+          '<div class="r32-lab-acts"><button type="button" class="go" id="r32LabGo">▶ Start test</button><label class="r32-file">📂 Replay a GPX<input type="file" accept=".gpx,application/gpx+xml" id="r32LabGpx" hidden></label></div>' +
+          '<div id="r32LabStatus" class="r32-note"></div><div id="r32LabLive"></div><div id="r32LabRes"></div>' +
+          '<details class="r32-guide"><summary>🔧 Outside tools for testing on real devices</summary><ul>' +
+          '<li><b>Chrome DevTools → More tools → Sensors</b>: override location in a desktop browser.</li>' +
+          '<li><b>Android Emulator → Extended controls → Location → Routes/GPX</b>: plays a whole route into Chrome on Android.</li>' +
+          '<li><b>Xcode → Debug → Simulate Location (GPX)</b>: the same for Safari on an iPhone simulator.</li>' +
+          '<li><b>A GPS logger app</b> on your phone records a real drive as GPX; replay it here with “Replay a GPX” to compare against the real trip time.</li>' +
+          '<li><b>Mock-location apps (e.g. Lockito on Android)</b>: drive a fake route on a real phone, which tests the real GPS pipeline.</li>' +
+          '<li><b>Playwright</b> (geolocation emulation) for automated regression tests in CI.</li>' +
+          '<li>Side-by-side check: run Google Maps or Waze on a second phone on the same drive and note both arrival times at the start and halfway.</li></ul></details></div>';
+        d.body.appendChild(m);
+        m.addEventListener('click', (e) => {
+          if (e.target.closest('[data-close]')) { if (LAB.on) labStop('closed'); m.classList.remove('show'); return; }
+          if (e.target.id === 'r32LabGo') { if (LAB.on) labStop('stopped by you'); else labStart(); }
+          if (e.target.closest('[data-labcsv]')) { const rows = [['sim_s', 'dist_m', 'app_remaining_s', 'true_remaining_s', 'shown']].concat(LAB.samples.map((s) => [s.t, s.d, s.pred, s.truth, '"' + s.shown + '"'])); dl('waylynq-test-samples.csv', rows.map((r) => r.join(',')).join('\n'), 'text/csv'); }
+          if (e.target.closest('[data-labjson]')) dl('waylynq-test-log.json', JSON.stringify({ opt: LAB.opt, result: LAB.result, samples: LAB.samples, prompts: LAB.prompts, reroutes: LAB.reroutes }, null, 2), 'application/json');
+        });
+        $('r32LabGpx').addEventListener('change', async (e) => {
+          const f = e.target.files && e.target.files[0]; if (!f) return;
+          const txt = await f.text();
+          const pts = Array.from(new DOMParser().parseFromString(txt, 'application/xml').querySelectorAll('trkpt, rtept')).map((n) => ({ lat: +n.getAttribute('lat'), lng: +n.getAttribute('lon'), t: n.querySelector('time') ? Date.parse(n.querySelector('time').textContent) : null })).filter((p) => isFinite(p.lat) && isFinite(p.lng));
+          if (pts.length < 5) { labStatus('That GPX has no track points.'); return; }
+          labStart(pts);
+        });
+      }
+      m.classList.add('show');
+      labStatus(allRoutes.length ? 'Route ready: ' + (destPlace ? String(destPlace.name || destPlace.label).split(',')[0] : 'planned route') + '. Choose options and press Start.' : 'Plan a route first, then press Start.');
+      paintLab();
+    }
+    R32.openLab = openLab;
+    function dl(name, text, type) { const a = el('a', { href: URL.createObjectURL(new Blob([text], { type: type })), download: name }); d.body.appendChild(a); a.click(); a.remove(); }
+    async function gpxRoute(pts) {
+      const from = { lat: pts[0].lat, lng: pts[0].lng, name: 'GPX start', label: 'GPX start' };
+      const to = { lat: pts[pts.length - 1].lat, lng: pts[pts.length - 1].lng, name: 'GPX end', label: 'GPX end' };
+      await planRoute(from, to, 'driving', 'lab');
+    }
+    function gpxTrajectory(pts) {
+      const out = []; let t = 0, dd = 0;
+      const t0 = pts[0].t;
+      for (let i = 0; i < pts.length; i++) {
+        if (i) { const seg = haversine(pts[i - 1], pts[i]); dd += seg; t = (pts[i].t && t0) ? (pts[i].t - t0) / 1000 : t + Math.max(1, seg / 13); }
+        const v = i ? haversine(pts[i - 1], pts[i]) / Math.max(0.5, t - out[i - 1][0]) : 0;
+        const row = [t, dd, v]; row.pos = { lat: pts[i].lat, lng: pts[i].lng, hdg: i ? bearing(pts[i - 1], pts[i]) : 0 };
+        out.push(row);
+      }
+      return { pts: out, src: pts, cum: out.map((x) => x[1]), total: dd, T: t };
+    }
+    addEventListener('pagehide', () => { if (LAB.on) Date.now = LAB.realNow; });
+
+    /* ====================================================================
+       BOOT
+    ==================================================================== */
+    function tick() {
+      g('rail', railButtons);
+      g('nav menu', navMenuItems);
+      g('dock', dockLayout);
+      g('tp', tpPanel);
+      g('traffic btn', wireTrafficButton);
+      g('view watch', wireViewWatch);
+      if (navActive()) { g('end btn', endButton); }
+    }
+    function boot() {
+      tick();
+      setInterval(() => g('tick', tick), 1500);
+      setInterval(() => { if (navActive()) { g('ahead', () => aheadTraffic(false)); g('lanes', () => laneTick()); } }, 15000);
+      setInterval(() => { if (!navActive() && allRoutes.length && TRAFFIC_KEY && Date.now() - liveFlowAt > 120000) g('route traffic', () => refreshTraffic(false)); }, 30000);
+      setTimeout(() => { syncWhalyToggle(); showDefaultDock(false); }, 600);
+      addEventListener('hashchange', () => setTimeout(() => showDefaultDock(false), 300));
+      R32.want3d = (R28().view === '2d') ? '2d' : '3d';
+      setTimeout(teslaCheck3d, 2500);
+      console.log('WayLynQ Round 32 ready — Whaly switch, test lab, driver dashboard, traffic & ETA upgrades');
+    }
+    if (d.readyState === 'loading') d.addEventListener('DOMContentLoaded', () => setTimeout(boot, 50)); else setTimeout(boot, 50);
+  })();
+  /* ===== end Round 32 ===== */
+
+
 
 
 
@@ -28694,7 +30365,7 @@ window.L&&window.L.maplibreGL||document.write('<scr'+'ipt src="https://cdn.jsdel
         '<div class="si-actions">' +
           '<button class="si-tile primary" data-go="maps" type="button">' +
             '<span class="si-tile-ico">\u{1F5FA}\uFE0F</span>' +
-            '<span class="si-tile-txt"><b>Open the map</b><small>Pick up where you left off</small></span>' +
+            '<span class="si-tile-txt"><b>\u2B06\uFE0F Click Map Above</b><small>Opens the map \u2014 pick up where you left off</small></span>' +
             '<span class="si-tile-go">\u2192</span>' +
           '</button>' +
           '<button class="si-tile" data-go="planner" type="button">' +
@@ -34870,10 +36541,10 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
       || vs.find(function(v){return /^en[-_]/i.test(v.lang);}) || vs[0] || null;
   }
   if(synth){ pickVoice(); try{ synth.onvoiceschanged=pickVoice; }catch(e){} }
-  function speak(text){
+  function speak(text, queue){
     if(!voiceOn || !synth || !text) return;
     try{
-      synth.cancel();
+      if(!queue) synth.cancel();
       var clean=String(text).replace(/[*_#`>]/g,'').replace(/\s+/g,' ').trim();
       var u=new SpeechSynthesisUtterance(clean);
       if(whalyVoice) u.voice=whalyVoice;
@@ -34948,6 +36619,7 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
   }
 
   function bubble(role,text,silent){
+    if(!log) build();                             // Round 32: a mic error before the panel existed threw here
     var b=doc.createElement('div'); b.className='wh-msg '+(role==='user'?'user':'whaly');
     b.textContent=text; log.appendChild(b); log.scrollTop=log.scrollHeight;
     return b;
@@ -34963,7 +36635,11 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
 
   /* ---------------- voice in (wake word) ---------------- */
   var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-  var WAKE=/\b(hey|ok|okay|yo|hi)?\s*(whaly|whaley|whale|wailey|waylee|waylyn|wally)\b/i;
+  /* Round 32 (#26): ONLY the phrase "Hey Whaly" wakes it (plus the ways speech engines
+     commonly spell it). A bare "whale", "Wally" or "WayLyn" in conversation no longer does. */
+  var WAKE=/\b(?:hey|hay|hei|heh)[\s,.!-]+(?:whaly|whaley|whalie|whaly's|wailey|waley|wally|whale-?y|whale ee|way lee|waylee)\b/i;
+  function enabledW(){ try{ return localStorage.getItem('waylynq:whaly:enabled')!=='false'; }catch(e){ return true; } }
+  function onMapW(){ return !document.body.classList.contains('shell-open'); }
   var voiceRec=null, voiceOnAir=false, wantVoice=false, directUntil=0, voicePaused=false;
   var mRec=null, mStream=null, mChunks=[], mTimer=null, listening=false;
   /* Phones (especially iPhone/Safari) behave differently from a laptop: they do
@@ -34994,6 +36670,7 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
      go silent. It auto-restarts and needs no button. */
   function startVoice(force){
     if(!SR || (!force && (voiceOnAir || voicePaused))) return;
+    if(!force && !enabledW()) return;            // Round 32 (#27): switched off = not listening
     try{
       voiceRec=new SR(); voiceRec.lang='en-US';
       /* Continuous + interim only on desktop; iOS/Android stop after one phrase,
@@ -35001,20 +36678,32 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
       voiceRec.continuous = !IS_MOBILE;
       voiceRec.interimResults = !IS_MOBILE;
       voiceRec.onresult=function(ev){
-        if(!ev.results[ev.results.length-1].isFinal) return;
-        var all=''; for(var i=0;i<ev.results.length;i++) all+=ev.results[i][0].transcript+' ';
+        /* Round 32 (#26): read ONLY the newest final phrase. The old loop joined every
+           phrase since listening began, so once "Whaly" had been heard a single time,
+           every later sentence still contained it and Whaly answered anything. */
+        var all='';
+        for(var i=ev.resultIndex;i<ev.results.length;i++){ if(ev.results[i].isFinal) all+=ev.results[i][0].transcript+' '; }
         all=all.replace(/\s+/g,' ').trim(); if(!all) return;
+        if(!enabledW()) return;
         var m=all.match(WAKE);
+        var H=window.WayLynRound32 && window.WayLynRound32.handleWake;
         if(Date.now() < directUntil){
           directUntil=0; setMicLive(false);
           var cmd=(m && m.index<8 ? all.slice(m.index+m[0].length) : all).replace(/^[,\s]+/,'').trim();
-          if(cmd) send(cmd);
+          if(cmd){ if(H && !pendingTerminal && !(panel && panel.classList.contains('show')) && H(cmd)===true) return; send(cmd); }
           return;
         }
-        if(m){
+        /* Ignore Whaly's / the guidance voice coming back through the speakers. */
+        if(synth && synth.speaking) return;
+        if(m && m.index<=12){
           var after=all.slice(m.index+m[0].length).replace(/^[,\s]+/,'').trim();
+          if(H){
+            var r=H(after && after.length>1 ? after : '');
+            if(r==='listen'){ directUntil=Date.now()+9000; setMicLive(true); return; }
+            if(r) return;
+          }
           open();
-          if(after && after.length>1){ say('On it.'); send(after); } else { say(greetLine()); }
+          if(after && after.length>1){ say('On it.'); send(after); } else { say(greetLine()); directUntil=Date.now()+9000; setMicLive(true); }
         }
       };
       voiceRec.onerror=function(e){
@@ -35113,7 +36802,7 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
   (function(){
     if(!SR) return;
     var started=false;
-    function begin(){ if(started||voiceOnAir) return; started=true; try{ startVoice(); }catch(e){} }
+    function begin(){ if(started||voiceOnAir||!enabledW()) return; started=true; try{ startVoice(); }catch(e){} }
     var kick=function(){
       if(!IS_MOBILE){
         document.removeEventListener('pointerdown',kick,true); document.removeEventListener('keydown',kick,true);
@@ -35138,6 +36827,7 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
   var pendingTerminal=null, lastTermAskAt=0;
   function askAirportTerminal(airport){
     if(!airport || airport.lat==null) return;
+    if(!enabledW()) return;                       // Round 32 (#27): no pop-ups while Whaly is off
     var now=Date.now();
     // don't double-ask for the same airport within a few seconds
     if(pendingTerminal && pendingTerminal.airport===airport.name && now-lastTermAskAt<8000) return;
@@ -35197,11 +36887,18 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
     }
     bubble('user',text); remember('user',text);
     profile.count=(profile.count||0)+1; save(K_PROF,profile);
-    var typing=bubble('whaly','…');
-    reply(text).then(function(res){
+    var typing=bubble('whaly','…'), spokeFirst='';
+    reply(text, function(partial){
+      typing.textContent=partial; log.scrollTop=log.scrollHeight;
+      /* Round 32 (#31): start talking as soon as the first sentence is complete. */
+      if(!spokeFirst){ var mm=partial.match(/^[\s\S]{12,}?[.!?](\s|$)/); if(mm){ spokeFirst=mm[0]; speak(spokeFirst); } }
+    }).then(function(res){
       typing.textContent=res.text; remember('whaly',res.text);
+      if(res.html){ var hx=doc.createElement('div'); hx.className='wh-rich'; hx.innerHTML=res.html; typing.appendChild(hx); }
       if(res.action) addAction(typing,res.action.label,res.action.fn);
-      speak(res.speak||res.text);
+      var sp=(res.speak!=null?res.speak:res.text)||'';
+      if(spokeFirst && sp.indexOf(spokeFirst.trim())===0) sp=sp.slice(spokeFirst.trim().length).trim(), sp && speak(sp,true);
+      else speak(sp);
       log.scrollTop=log.scrollHeight;
     }).catch(function(){
       typing.textContent='Hmm, I lost that one. Try again?'; speak('Try that again?');
@@ -35232,20 +36929,49 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
      facts, advice, small talk — like ChatGPT, right out of the box. Always
      wrapped so a slow or missing network silently falls back to the local brain,
      never a visible error. */
-  function tryModel(text){
+  function tryModel(text, onDelta){
     var custom = window.WAYLYN_AI_ENDPOINT;
     var ep = custom || 'https://text.pollinations.ai/openai';
     var sys = 'You are Whaly, WayLynQ\'s warm, witty in-car AI companion (whale and ocean theme; WayLynQ supports whale conservation). You can talk about ANY topic the driver raises — directions, trip ideas, recipes, facts, advice, small talk — like a helpful general AI assistant. Keep answers concise and easy to hear while driving, usually under 70 words, friendly and clear.';
+    /* Round 32 (#31/#36): give the model the live trip, and keep answers short and spoken. */
+    try{ var ctx=window.WayLynRound32&&window.WayLynRound32.context?window.WayLynRound32.context():''; if(ctx) sys+=' Live context: '+ctx+'.'; }catch(e){}
+    sys+=' Answer in one to three short spoken sentences. Understand casual or imperfect English and answer exactly what was asked.';
     var msgs=[{role:'system',content:sys}].concat(conv.slice(-10).map(function(m){return {role:m.role==='user'?'user':'assistant',content:m.text};})).concat([{role:'user',content:text}]);
-    var body = custom ? { messages: msgs } : { model:'openai', messages: msgs, private:true, referrer:'waylynq' };
+    var stream = !custom && typeof onDelta==='function' && !!(window.ReadableStream && window.TextDecoder);
+    var body = custom ? { messages: msgs } : { model:'openai', messages: msgs, private:true, referrer:'waylynq', stream: stream };
     return new Promise(function(res,rej){
-      var done=false, to=setTimeout(function(){ if(!done){done=true;rej();} },9000);
+      var done=false, acc='', raw='';
+      var firstTO=setTimeout(function(){ if(!done && !acc){ done=true; clearTimeout(hardTO); rej(); } }, 4500);
+      var hardTO=setTimeout(function(){ if(!done){ done=true; clearTimeout(firstTO); acc.trim()?res(acc.trim()):rej(); } }, 12000);
+      function finish(){
+        if(done) return; done=true; clearTimeout(firstTO); clearTimeout(hardTO);
+        if(!acc.trim() && raw){ try{ var j=JSON.parse(raw); acc=(j&&(j.reply||j.text||(j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)))||''; }catch(e){ acc=raw; } }
+        acc=String(acc||'').trim(); acc?res(acc):rej();
+      }
       fetch(ep,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
-        .then(function(r){ return r.ok?r.text():Promise.reject(); })
-        .then(function(raw){ if(done)return; done=true; clearTimeout(to);
-          var t=''; try{ var j=JSON.parse(raw); t=(j&&(j.reply||j.text||(j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)))||''; }catch(e){ t=raw; }
-          t=String(t||'').trim(); t?res(t):rej();
-        }).catch(function(){ if(!done){done=true;clearTimeout(to);rej();} });
+        .then(function(r){
+          if(!r.ok) return Promise.reject();
+          if(!stream || !r.body || !r.body.getReader) return r.text().then(function(t){ raw=t; finish(); });
+          var reader=r.body.getReader(), dec=new TextDecoder(), buf='', sse=false;
+          function pump(){
+            return reader.read().then(function(x){
+              if(x.done){ if(!sse) raw=buf; finish(); return; }
+              var chunk=dec.decode(x.value,{stream:true}); buf+=chunk;
+              if(!sse && /(^|\n)data:/.test(buf)) sse=true;
+              if(sse){
+                var lines=buf.split('\n'); buf=lines.pop();
+                lines.forEach(function(L){
+                  L=L.trim(); if(L.indexOf('data:')!==0) return;
+                  var p=L.slice(5).trim(); if(p==='[DONE]'){ return; }
+                  try{ var j=JSON.parse(p); var c=j.choices&&j.choices[0]; var dl=(c&&((c.delta&&c.delta.content)||(c.message&&c.message.content)))||'';
+                    if(dl){ acc+=dl; clearTimeout(firstTO); if(!done){ try{ onDelta(acc); }catch(e){} } } }catch(e){}
+                });
+              }
+              return pump();
+            });
+          }
+          return pump();
+        }).catch(function(){ finish(); });
     });
   }
 
@@ -35364,7 +37090,7 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
         action:{ label:'Go to '+where, fn:function(){ routeSentence(text); close(); } } };
     }
     // open question → answer conversationally, offer the AI brain for the deep stuff
-    if(/^(what|who|when|where|why|how|is|are|can|does|do|should|could|would|explain|tell me|define)\b/.test(t) || /\?$/.test(t)){
+    if(/^(what|whats|what's|who|whos|who's|when|where|wheres|where's|why|how|hows|how's|is|are|can|does|do|should|could|would|explain|tell me|define)\b/.test(t) || /\?$/.test(t)){
       return { text:'Good question. My built-in brain covers navigation, trips, recipes, quick math and the time. For anything deeper, connect my AI brain (the WayLynQ AI endpoint) and I’ll answer it fully. In the meantime — want me to help with your drive?' };
     }
     // final fallback: a place name? OFFER it (don’t auto-navigate), else chat
@@ -35415,7 +37141,14 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
     return null;
   }
 
-  function reply(text){
+  function reply(text, onDelta){
+    /* Round 32 (#36): the app's brain first — forecasts, trip status, next turn,
+       limits, traffic, views, dashboard — answered locally in well under a second. */
+    var B = window.WayLynRound32 && window.WayLynRound32.brain;
+    var first = B ? Promise.resolve(B(text)).catch(function(){ return null; }) : Promise.resolve(null);
+    return first.then(function(br){ return br || replyCore(text, onDelta); });
+  }
+  function replyCore(text, onDelta){
     // 1) navigation + commands: handle locally, instantly, reliably
     var act = actionIntent(text);
     if(act && act._nav){
@@ -35423,20 +37156,21 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
       var p = (window.WayLyn && window.WayLyn.smartTo) ? window.WayLyn.smartTo(act._nav) : Promise.resolve(null);
       return p.then(function(r){
         if(r && r.mode==='fly'){
-          return { text:'✈️ '+(r.name||'That')+' is about '+r.km+' km away — too far to drive, so I’ve opened Flight mode with the nearest airports. Pick your flight and I’ll map it.',
+          return { text:'✈️ '+(r.name||'That')+' is overseas (about '+r.km+' km) — no road goes there, so I’ve opened Flight mode with the nearest airports. Pick your flight and I’ll map it.',
             speak:(r.name||'That')+' is overseas, so I’ve opened flight options for you.' };
         }
         if(r && r.notFound){ return { text:'I couldn’t find “'+destOf(act._nav)+'”. Can you give me a city or address?' }; }
         routeSentence(act._nav);
         var nm = (r && r.name) || destOf(act._nav);
         setTimeout(close, 400);
+        if(r && r.km>800) return { text:'On it — routing you to '+nm+'. That’s a long drive (about '+Math.round(r.km*0.621)+' miles); tap Fly in the directions panel if you’d rather compare flights.', speak:'Routing you to '+nm+'. It’s a long drive.' };
         return { text:'On it — routing you to '+nm+'. Buckle up!', speak:'Routing you to '+nm+'.' };
       }).catch(function(){ routeSentence(act._nav); setTimeout(close,400); return { text:'Routing you there now.' }; });
     }
     if(act) return Promise.resolve(act);
     // 2) everything else: the real open-domain brain, with the local brain as a
     //    safety net so there is never a visible error or a dead end
-    return tryModel(text).then(function(t){ return { text:t }; }).catch(function(){ return localReply(text); });
+    return tryModel(text, onDelta).then(function(t){ return { text:t }; }).catch(function(){ return localReply(text); });
   }
 
   /* ---------------- public API + launcher ---------------- */
@@ -35444,7 +37178,7 @@ window.addEventListener('load',()=>{install(); setTimeout(install,500);},{once:t
      start so the always-on listener releases the microphone, then resumeVoice
      when they finish — so every mic in the app works, never fighting the wake
      listener for the same microphone. */
-  window.WLWhaly = { open:open, close:close, ask:function(t){ open(); setTimeout(function(){ send(t); },120); }, speak:speak,
+  window.WLWhaly = { open:open, close:close, ask:function(t){ open(); setTimeout(function(){ send(t); },120); }, speak:speak, reply:reply, enabled:enabledW,
     askAirportTerminal:askAirportTerminal,
     pauseVoice:function(){ voicePaused=true; if(voiceRec){ try{ voiceRec.stop(); }catch(e){} } },
     resumeVoice:function(){ voicePaused=false; setTimeout(startVoice, 600); } };
@@ -36653,5 +38387,276 @@ body:not(.light-mode):not(.osm-base):not(.openfreemap-base) .leaflet-tile-pane{
   filter: brightness(1.5) contrast(.9) saturate(.85) !important;
 }
 </style>
+<style id="waylynq-round32-css">
+/* ======================================================================
+   ROUND 32 — styles for items 23–46 (see the Round 32 script for the list)
+   ====================================================================== */
+
+/* ---- 24 · "Click Map Above" with an arrow that points at the menu ---- */
+#heroOpenMap .r32-up { display: inline-block; font-size: 1.15em; animation: r32Bob 1.4s ease-in-out infinite; }
+@keyframes r32Bob { 0%, 100% { transform: translateY(1px); } 50% { transform: translateY(-4px); } }
+@media (prefers-reduced-motion: reduce) { #heroOpenMap .r32-up { animation: none; } }
+
+/* ---- 25 · "Click Map" underlined in every menu ---- */
+html body #wlTop .top-nav button[data-go="maps"],
+html body #wlNav button[data-go="maps"],
+html body .top-clickmap,
+html body #wlMenu a[data-go="maps"],
+html body .foot a[data-go="maps"],
+html body footer a[data-go="maps"] {
+  text-decoration: underline !important; text-decoration-thickness: 2px !important; text-underline-offset: 5px !important;
+}
+
+/* ---- 42 · traffic colours: blue clear → yellow slow → orange heavy ---- */
+html body, html body.light-mode, html:root {
+  --traffic-clear: #1a73e8 !important;
+  --traffic-mod: #ffc400 !important;
+  --traffic-heavy: #ff6d00 !important;
+}
+html body:not(.light-mode) { --traffic-clear: #4c9bff !important; --traffic-mod: #ffd23f !important; --traffic-heavy: #ff8a2a !important; }
+
+/* ---- 27 · Whaly switch in the POI rail ---- */
+#quick-rail .r32-tgl { gap: 8px; }
+#quick-rail .r32-tgl .r32-sw { position: relative; width: 34px; height: 20px; border-radius: 999px; background: #c3cad3; flex: 0 0 auto; transition: background .18s; }
+#quick-rail .r32-tgl .r32-sw i { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .18s; }
+#quick-rail .r32-tgl.on .r32-sw { background: #1a73e8; }
+#quick-rail .r32-tgl.on .r32-sw i { transform: translateX(14px); }
+html body.r32-whaly-off #aiDock, html body.r32-whaly-off #aiOpen { display: none !important; }
+#navMenu #r32NavWhaly .r32-lbl { font-weight: 700; }
+
+/* ---- 30 · person-speaking icon beside the whale ---- */
+#aiDock .ai-mark.r32-speaker { display: inline-grid !important; place-items: center !important; width: 34px !important; height: 34px !important;
+  border-radius: 50% !important; background: #e8f0fe !important; color: #1a73e8 !important; cursor: pointer !important; flex: 0 0 auto !important; }
+#aiDock .ai-mark.r32-speaker:hover { background: #d2e3fc !important; }
+#aiDock .ai-mark.r32-speaker svg { display: block; }
+
+/* ---- 33 · Plan Trip + mic centred, Trip History below ---- */
+#aiDock .ai-field { display: block !important; }
+#aiDock .ai-field #aiInput { width: 100% !important; box-sizing: border-box !important; }
+#aiDock .r32-ai-acts { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 10px 14px 4px; }
+#aiDock .r32-ai-acts #r31Mic { flex: 0 0 auto; width: 48px; height: 48px; border-radius: 50%; border: 1px solid #d0d7de; background: #fff; color: #1a73e8;
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer; margin: 0; }
+#aiDock .r32-ai-acts #r31Mic.on { background: #d93025; border-color: #d93025; color: #fff; }
+#aiDock .r32-ai-acts #aiGo { position: static !important; margin: 0 !important; min-width: 150px; height: 48px; border-radius: 999px !important;
+  font-weight: 800 !important; font-size: 1.02rem !important; padding: 0 24px !important; }
+#aiDock .r32-ai-hist { display: flex; flex-direction: column; align-items: center; padding: 4px 14px 10px; }
+.r32-hist-btn { border: 1px solid #d0d7de; background: #fff; color: #1f2328; border-radius: 999px; height: 38px; padding: 0 18px; font: 700 .9rem var(--font-ui, system-ui, sans-serif); cursor: pointer; }
+.r32-hist-btn.on, .r32-hist-btn:hover { background: #e8f0fe; border-color: #1a73e8; color: #1a73e8; }
+
+/* trip-history list (Whaly box + directions panel) */
+.r32-histbox { width: 100%; box-sizing: border-box; margin-top: 8px; border: 1px solid #e1e6eb; border-radius: 12px; background: #fff; color: #1f2328;
+  max-height: 260px; overflow-y: auto; text-align: left; }
+.r32-histbox[hidden] { display: none !important; }
+.r32-hist-head { display: flex; align-items: center; justify-content: space-between; padding: 9px 12px; border-bottom: 1px solid #eef1f4; position: sticky; top: 0; background: #fff; }
+.r32-x { border: 0; background: transparent; font-size: 15px; cursor: pointer; color: #57606a; }
+.r32-hist-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid #f2f4f6; }
+.r32-hist-row:last-child { border-bottom: 0; }
+.r32-hist-ico { flex: 0 0 auto; }
+.r32-hist-txt { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.r32-hist-txt b { font-size: .95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.r32-hist-txt small { font-size: .78rem; color: #57606a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.r32-hist-row button { flex: 0 0 auto; border: 0; background: #1a73e8; color: #fff; border-radius: 999px; padding: 6px 14px; font-weight: 700; cursor: pointer; }
+.r32-hist-empty, .r32-hist-sub { padding: 12px; color: #57606a; font-size: .88rem; }
+.r32-hist-sub { padding-bottom: 4px; }
+
+/* Whaly's answers inside the one-prompt box */
+#aiOut .r32-answer { display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; }
+#aiOut .r32-ans-ico { font-size: 22px; line-height: 1; flex: 0 0 auto; }
+#aiOut .r32-ans-body { flex: 1 1 auto; min-width: 0; }
+#aiOut .r32-ans-text { font-size: .98rem; line-height: 1.42; color: var(--text-bright, #1f2328); white-space: pre-wrap; }
+#aiOut .r32-typing { letter-spacing: 3px; animation: r32Blink 1s infinite; }
+@keyframes r32Blink { 50% { opacity: .35; } }
+#aiFoot .go { background: #1a73e8; color: #fff; border: 0; border-radius: 999px; padding: 9px 16px; font-weight: 700; cursor: pointer; }
+
+/* 12-hour forecast strip (answer + projected card) */
+.r32-wx { display: flex; gap: 6px; overflow-x: auto; padding: 8px 2px 4px; -webkit-overflow-scrolling: touch; }
+.r32-wx-h { flex: 0 0 52px; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 7px 2px; border-radius: 12px; background: #f3f6fa; color: #1f2328; }
+.r32-wx-h small { font-size: .72rem; color: #57606a; font-weight: 700; }
+.r32-wx-h span { font-size: 20px; line-height: 1.1; }
+.r32-wx-h b { font-size: .95rem; font-variant-numeric: tabular-nums; }
+.r32-wx-h i { font-style: normal; font-size: .7rem; font-weight: 700; color: #1a73e8; min-height: 1em; }
+#r32WxCard { position: fixed; z-index: 7000; left: 50%; bottom: 104px; transform: translate(-50%, 12px); width: min(680px, calc(100vw - 24px)); opacity: 0; pointer-events: none;
+  background: #fff; color: #1f2328; border-radius: 16px; box-shadow: 0 18px 48px rgba(0,0,0,.32); padding: 10px 12px 12px; transition: opacity .2s, transform .2s; }
+#r32WxCard.show { opacity: 1; pointer-events: auto; transform: translate(-50%, 0); }
+#r32WxCard .r32-wx-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 2px; }
+#r32WxCard .r32-wx-head button { border: 0; background: #f1f3f5; border-radius: 50%; width: 30px; height: 30px; cursor: pointer; }
+#r32WxCard .r32-wx-sum { padding: 6px 4px 0; font-size: .9rem; line-height: 1.4; color: #33393f; }
+html body.navigating #r32WxCard { bottom: calc(var(--wl27-bar-h, 90px) + 22px); }
+html body.panel-open #r32WxCard { left: calc(50% + var(--panel-w, 400px) / 2); width: min(680px, calc(100vw - var(--panel-w, 400px) - 24px)); }
+#wlWhaly .wh-rich { margin-top: 8px; }
+#wlWhaly .wh-rich .r32-wx-h { background: #1d2a40; color: #eaf2ff; }
+#wlWhaly .wh-rich .r32-wx-h small { color: #9fb3cf; }
+
+/* ---- 34 · the recent-searches dropdown never covers the field you type in ---- */
+#tripPanel .tp-ac { box-shadow: 0 14px 34px rgba(0,0,0,.22) !important; }
+
+/* ---- 35 · Recent trips beside + Add stop ---- */
+#tripPanel .tp-share { flex-wrap: wrap !important; row-gap: 8px !important; }
+#tripPanel .tp-share #r32TpHist, #tripPanel .tp-share #tpAddStop { flex: 1 1 40% !important; min-width: 0 !important; justify-content: center !important; }
+#tripPanel .tp-share #r32TpHist { order: -2; }
+#tripPanel .tp-share #tpAddStop { order: -1; }
+#tripPanel .tp-share #r32TpHist.on { background: #e8f0fe !important; border-color: #1a73e8 !important; color: #1a73e8 !important; }
+#tripPanel .r32-tp-histbox { margin: 0 20px 12px; width: auto; }
+
+/* ---- 37 · detailed trip views: turn list ≥ 60 %, destination compact and clear ---- */
+/* Trip guide */
+#r31Guide .r31-hero { height: clamp(92px, 15vh, 128px) !important; }
+#r31Guide .r31-hero-t small { font-size: 11px !important; }
+#r31Guide .r31-hero-t b { display: inline-block !important; font-size: clamp(1rem, 2.4vw, 1.2rem) !important; line-height: 1.2 !important;
+  background: rgba(10, 18, 32, .82) !important; color: #fff !important; padding: 5px 12px 6px !important; border-radius: 999px !important; margin: 4px 0 3px !important;
+  text-shadow: none !important; box-shadow: 0 2px 10px rgba(0,0,0,.35) !important; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#r31Guide .r31-hero-t b::before { content: "🏁 "; }
+#r31Guide .r31-hero-t span { font-size: 12px !important; }
+#r31Guide .r31-kpis { padding: 8px 10px 2px !important; }
+#r31Guide .r31-kpis b { font-size: 1.08rem !important; }
+#r31Guide .r31-g-acts { padding: 8px 18px 10px !important; }
+#r31Guide #r31Plan, #r31Guide .r31-sec:has(.r31-plan) { min-height: 60vh; }
+#r31Guide .r31-plan li { font-size: 1.02rem !important; padding-top: 10px !important; padding-bottom: 10px !important; }
+#r31Guide .r31-plan li b { font-weight: 700 !important; }
+#r31Guide .r31-plan li.z b { font-size: .95rem !important; }
+/* Trip overview during navigation */
+html body.navigating #tripSheet .ts-inner { height: max(260px, calc(var(--r28-fab-top, 700px) - var(--r28-speed-bottom, 150px) - 22px)) !important; }
+html body #tripSheet .ts-body { flex: 1 0 60% !important; min-height: 60% !important; }
+html body #tripSheet .ts-title { font-size: .92rem !important; font-weight: 600 !important; }
+html body #tripSheet .ts-title b { display: inline-block; background: #0d1b2e; color: #fff !important; padding: 3px 10px 4px; border-radius: 999px; font-size: .95rem; margin-left: 4px; }
+html body #tripSheet .ts-title b::before { content: "🏁 "; }
+html body #tripSheet .ts-kpi b { font-size: 1rem !important; }
+html body #tripSheet .ts-instr { font-size: 1rem !important; }
+/* Route details (steps) */
+#stepsModal .wl-modal-inner { display: flex !important; flex-direction: column !important; max-height: 86vh !important; }
+#stepsModal #stepsModalTitle { font-size: .95rem !important; }
+#stepsModal #stepsModalBody { flex: 1 0 60% !important; min-height: 60vh !important; overflow-y: auto !important; }
+
+/* ---- 40 + 41 · arrival / miles / time box ≤ 40 % wide, End beside Time left ---- */
+@media (min-width: 641px) {
+  html body.navigating #navBar#navBar#navBar#navBar {
+    width: clamp(300px, 37vw, 720px) !important; min-width: 0 !important; max-width: 40vw !important;
+    height: auto !important; min-height: 0 !important; padding: 6px 8px !important; border-radius: 20px !important;
+  }
+  html body.navigating #navBar#navBar#navBar#navBar .nb-stat { flex: 1 1 0 !important; min-width: 0 !important; padding: 2px clamp(6px, .8vw, 12px) !important; }
+  html body.navigating #navBar#navBar#navBar#navBar .nb-stat b { font-size: clamp(1.02rem, 1.65vw, 1.55rem) !important; }
+  html body.navigating #navBar#navBar#navBar#navBar .nb-stat span { font-size: clamp(.68rem, .85vw, .86rem) !important; margin-top: 2px !important; }
+  html body.navigating #navBar#navBar#navBar#navBar .bar-btn { width: 34px !important; height: 34px !important; min-width: 34px !important; font-size: 15px !important; padding: 0 !important; }
+}
+html body.navigating #navBar#navBar#navBar#navBar .nb-x1,
+html body.navigating #navBar#navBar#navBar#navBar .nb-x2,
+html body.navigating #navBar#navBar#navBar#navBar .nb-x3,
+html body.navigating #navBar#navBar#navBar#navBar .nb-x4 { display: none !important; }
+html body.navigating #navBar #r32EndNav {
+  flex: 0 0 auto; align-self: center; display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
+  min-width: 56px; height: 52px; margin: 0 4px 0 6px; border: 0; border-radius: 14px; background: #d93025; color: #fff !important; cursor: pointer;
+  font: 800 .82rem/1 var(--font-ui, system-ui, sans-serif); box-shadow: 0 2px 8px rgba(217,48,37,.35);
+}
+html body.navigating #navBar #r32EndNav * { color: #fff !important; }
+html body.navigating #navBar #r32EndNav span { font-size: 1rem; }
+html body.navigating #navBar #r32EndNav:hover { background: #b3261e; }
+#r32EndNav { display: none; }
+html body.navigating #r32EndNav { display: inline-flex; }
+@media (max-width: 640px) { html body.navigating #navBar #r32EndNav { min-width: 48px; height: 46px; } }
+
+/* ---- 43 · lane strip with HOV ---- */
+#r32Lanes { position: fixed; z-index: 6050; left: 252px; top: 150px; background: rgba(13, 21, 36, .9); color: #fff;
+  border-radius: 12px; padding: 7px 9px 6px; box-shadow: 0 6px 18px rgba(0,0,0,.35); font: 600 11.5px/1.25 var(--font-ui, system-ui, sans-serif); }
+#r32Lanes[hidden] { display: none !important; }
+.r32-lanes-row { display: flex; gap: 4px; }
+.r32-lane { width: 26px; height: 34px; border-radius: 5px; display: grid; place-items: center; font-size: 14px; font-weight: 900; color: #0d1524; background: #8b97a8; position: relative; }
+.r32-lane.lv-clear { background: var(--traffic-clear); color: #fff; }
+.r32-lane.lv-moderate { background: var(--traffic-mod); }
+.r32-lane.lv-heavy { background: var(--traffic-heavy); }
+.r32-lane.hov { outline: 2px solid #fff; outline-offset: -2px; }
+.r32-lane.hov.est { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.35) 0 4px, transparent 4px 8px); }
+.r32-lanes-cap { margin-top: 5px; opacity: .92; white-space: nowrap; }
+@media (max-width: 640px) { #r32Lanes { left: 50%; transform: translateX(-50%); top: auto; bottom: calc(var(--wl27-bar-h, 80px) + 70px); } }
+
+/* ---- 44 · zone alerts ---- */
+#r32Zone { position: fixed; z-index: 7100; left: 50%; top: 14px; transform: translate(-50%, -140%); display: flex; gap: 12px; align-items: center;
+  width: min(560px, calc(100vw - 24px)); padding: 12px 16px; background: #fff8e1; color: #3b2f00; border: 2px solid #f2b600; border-radius: 16px;
+  box-shadow: 0 14px 36px rgba(0,0,0,.3); transition: transform .25s ease; }
+#r32Zone.show { transform: translate(-50%, 0); }
+#r32Zone .r32-z-ico { font-size: 28px; }
+#r32Zone b { display: block; font-size: 1rem; }
+#r32Zone small { display: block; font-size: .86rem; line-height: 1.35; margin-top: 2px; }
+
+/* ---- 44 · 45 · 46 · dashboard modal ---- */
+.r32-modal { position: fixed; inset: 0; z-index: 100050; display: none; align-items: center; justify-content: center; background: rgba(6, 12, 24, .5); padding: 12px; }
+.r32-modal.show { display: flex; }
+.r32-modal-in { --r32-s1: #257de0; --r32-s2: #f47230; --r32-surface: #ffffff; width: min(720px, 100%); max-height: calc(100dvh - 24px); display: flex; flex-direction: column;
+  background: #fff; color: #191919; border-radius: 18px; box-shadow: 0 24px 60px rgba(0,0,0,.4); overflow: hidden; font-family: var(--font-ui, system-ui, sans-serif); }
+.r32-modal-head, .r32-tabs, .r32-modal-foot { flex-shrink: 0; }
+.r32-modal-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; font-size: 1.1rem; }
+.r32-sp { flex: 1 1 auto; }
+.r32-modal-head button { border: 0; background: #f1f3f5; border-radius: 50%; width: 34px; height: 34px; cursor: pointer; font-size: 15px; }
+.r32-tabs { display: flex; gap: 6px; padding: 0 14px 10px; overflow-x: auto; border-bottom: 1px solid #eceff2; }
+.r32-tabs button { flex: 0 0 auto; border: 1px solid #d0d7de; background: #fff; border-radius: 999px; padding: 7px 14px; font-weight: 700; cursor: pointer; color: #33393f; }
+.r32-tabs button.on { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+.r32-modal-body { padding: 12px 16px 16px; overflow-y: auto; }
+.r32-modal-body h4 { margin: 16px 0 6px; font-size: .95rem; }
+.r32-modal-foot { display: flex; gap: 8px; flex-wrap: wrap; padding: 10px 16px 14px; border-top: 1px solid #eceff2; align-items: center; }
+.r32-modal-foot input { flex: 1 1 200px; min-width: 0; height: 40px; border: 1px solid #d0d7de; border-radius: 10px; padding: 0 12px; font-size: .95rem; }
+.r32-modal-foot button, .r32-lab-acts button, .r32-file { height: 40px; border: 1px solid #d0d7de; background: #fff; border-radius: 999px; padding: 0 16px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; color: #1f2328; font-size: .9rem; }
+.r32-modal-foot button.go, .r32-lab-acts button.go { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+.r32-kpis, .r32-lab-kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.r32-kpi { border: 1px solid #e6eaef; border-radius: 12px; padding: 10px 12px; }
+.r32-kpi b { display: block; font-size: 1.45rem; font-weight: 800; font-variant-numeric: tabular-nums; color: #191919; }
+.r32-kpi span { display: block; font-size: .82rem; color: #33393f; font-weight: 600; }
+.r32-kpi small { display: block; font-size: .74rem; color: #666; margin-top: 2px; }
+.r32-chart { width: 100%; height: auto; display: block; }
+.r32-chart .r32-grid { stroke: #e9ecef; stroke-width: 1; }
+.r32-chart .r32-ax { fill: #666; font-size: 11px; font-family: var(--font-ui, system-ui, sans-serif); }
+.r32-chart rect:hover { filter: brightness(1.12); }
+.r32-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: .8rem; color: #33393f; margin: 4px 0 0; }
+.r32-legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -1px; margin-right: 5px; }
+.r32-legend i.dash { width: 16px; height: 0; border-top: 2px dashed; border-radius: 0; vertical-align: 3px; background: none !important; }
+.r32-legend i.dot { border-radius: 50%; }
+.r32-table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: .86rem; font-variant-numeric: tabular-nums; }
+.r32-table th, .r32-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eef1f4; }
+.r32-table th { color: #57606a; font-weight: 700; }
+.r32-tips { margin: 4px 0 0; padding-left: 20px; }
+.r32-tips li { margin: 6px 0; line-height: 1.45; font-size: .92rem; }
+.r32-note { color: #57606a; font-size: .82rem; line-height: 1.45; margin: 10px 0 0; }
+.r32-empty { color: #666; font-size: .88rem; padding: 18px 4px; }
+.r32-prices { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 12px; font-size: .84rem; color: #33393f; }
+.r32-prices input { width: 80px; margin-left: 6px; height: 32px; border: 1px solid #d0d7de; border-radius: 8px; padding: 0 8px; }
+.r32-toggles { display: flex; flex-direction: column; gap: 10px; margin-bottom: 10px; }
+.r32-switch { display: grid; grid-template-columns: auto 1fr; column-gap: 12px; align-items: center; font-weight: 700; cursor: pointer; }
+.r32-switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.r32-switch span { grid-row: span 2; width: 44px; height: 26px; border-radius: 999px; background: #c3cad3; position: relative; transition: background .18s; }
+.r32-switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .18s; }
+.r32-switch input:checked + span { background: #1a73e8; }
+.r32-switch input:checked + span::after { transform: translateX(18px); }
+.r32-switch input:focus-visible + span { outline: 2px solid #1a73e8; outline-offset: 2px; }
+.r32-switch small { font-weight: 500; color: #57606a; font-size: .8rem; }
+.r32-guide { border: 1px solid #e6eaef; border-radius: 12px; padding: 10px 12px; margin: 8px 0; }
+.r32-guide summary { font-weight: 800; cursor: pointer; }
+.r32-guide ul { margin: 8px 0 2px; padding-left: 20px; }
+.r32-guide li { margin: 5px 0; line-height: 1.45; font-size: .9rem; }
+
+/* ---- 23 · Navigation Test Lab (docked so the map stays visible) ---- */
+#r32Lab { position: fixed; z-index: 100040; top: 10px; right: 10px; bottom: 10px; width: min(400px, calc(100vw - 20px)); display: none; flex-direction: column;
+  background: #fff; color: #191919; border-radius: 16px; box-shadow: 0 20px 54px rgba(0,0,0,.38); overflow: hidden; font-family: var(--font-ui, system-ui, sans-serif);
+  --r32-s1: #257de0; --r32-s2: #f47230; }
+#r32Lab.show { display: flex; }
+.r32-lab-body { padding: 0 14px 14px; overflow-y: auto; }
+.r32-lab-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; margin-top: 10px; }
+.r32-lab-grid label { min-width: 0; display: flex; flex-direction: column; gap: 4px; font-size: .78rem; font-weight: 700; color: #33393f; }
+.r32-lab-grid select, .r32-lab-grid input[type=number] { width: 100%; min-width: 0; height: 36px; border: 1px solid #d0d7de; border-radius: 9px; padding: 0 8px; font-size: .86rem; background: #fff; color: #191919; }
+.r32-lab-grid .r32-chk { flex-direction: row; align-items: center; gap: 8px; grid-column: span 2; font-weight: 600; }
+.r32-lab-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.r32-lab-kpis { margin-top: 10px; grid-template-columns: 1fr 1fr; }
+.r32-lab-kpis .r32-kpi b { font-size: 1.2rem; }
+.r32-lab-bar { height: 6px; border-radius: 99px; background: #eceff2; margin-top: 10px; overflow: hidden; }
+.r32-lab-bar i { display: block; height: 100%; background: #1a73e8; }
+#r32LabRes h4 { margin: 14px 0 4px; }
+@media (max-width: 640px) { #r32Lab { top: auto; height: 62vh; left: 10px; right: 10px; width: auto; } }
+
+/* ---- 38 · 3D-lite when the 3D engine can't run (Tesla, old WebGL, lost GPU context) ---- */
+html body.navigating.r32-tilt #map { transform: perspective(1100px) rotateX(40deg) scale(1.32) !important; transform-origin: 50% 64% !important; }
+html.wl-course body.navigating.r32-tilt #map { transform: perspective(1100px) rotateX(40deg) rotate(var(--wl-rot, 0deg)) scale(1.32) !important; transform-origin: 50% 50% !important; }
+#r28ViewCtl button.r32-lite::after { content: " lite"; font-size: .7em; opacity: .8; }
+/* Tesla screen: bigger touch targets for the view switch and the trip box buttons */
+html.wl-tesla #r28ViewCtl button { min-height: 48px !important; min-width: 64px !important; font-size: 1.02rem !important; }
+html.wl-tesla #r28NavView, html.wl-tesla body.navigating #navBar #r32EndNav { min-height: 52px !important; }
+</style>
+
 </body>
 </html>
